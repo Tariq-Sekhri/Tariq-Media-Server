@@ -3,6 +3,7 @@ $ErrorActionPreference = 'Stop'
 $projectRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $backendDir = Join-Path $projectRoot 'backend'
 . (Join-Path $projectRoot 'scripts\tms-paths.ps1')
+. (Join-Path $projectRoot 'scripts\tms-playback-active.ps1')
 $env:TMS_LIBRARY_ROOT = $libraryRoot
 $runtimeDir = Join-Path $dataRoot 'backend-runtime'
 New-Item -ItemType Directory -Force -Path $runtimeDir | Out-Null
@@ -44,6 +45,9 @@ if (!$builtStamp -and (Test-Path $runtimeExe)) {
     }
 }
 $retryAt = [DateTime]::MinValue
+# The compiled exe stays in target\debug until playback is idle.
+$pendingStamp = $null
+$restartDeferral = @{ DeferredSince = $null; LastLog = $null }
 try {
     while ($true) {
         if ((!$server -or $server.HasExited) -and (Test-Path $runtimeExe)) {
@@ -52,18 +56,36 @@ try {
             Write-ControllerLog "Existing backend runtime started immediately (PID $($server.Id))."
         }
         $stamp = Get-SourceStamp
-        if ($stamp -ne $builtStamp -and [DateTime]::UtcNow -ge $retryAt) {
+        if ($pendingStamp -and $stamp -eq $builtStamp) {
+            # Sources went back to the running build; nothing left to publish.
+            $pendingStamp = $null
+            Reset-TmsRestartDeferral -State $restartDeferral
+        }
+        if ($stamp -ne $builtStamp -and $stamp -ne $pendingStamp -and [DateTime]::UtcNow -ge $retryAt) {
             Write-ControllerLog 'Building backend; existing runtime remains available.'
             $result = Start-TmsHiddenProcess -FilePath $cargo -Arguments 'build' -WorkingDirectory $backendDir -LogPath $buildLog -Wait
             if ($result -eq 0) {
-                Stop-BackendProcessTree
-                Copy-Item $compiledExe $runtimeExe -Force
-                $builtStamp = $stamp
-                [IO.File]::WriteAllText($stampFile, $builtStamp)
-                Write-ControllerLog 'Backend build published.'
+                $pendingStamp = $stamp
             } else {
                 Write-ControllerLog "Build failed ($result); retaining last successful runtime and retrying in 60 seconds."
                 $retryAt = [DateTime]::UtcNow.AddSeconds(60)
+            }
+        }
+        if ($pendingStamp) {
+            $serverDown = !$server -or $server.HasExited
+            if ($serverDown -or (Test-TmsRestartAllowed -State $restartDeferral -Name 'backend' -Log ${function:Write-ControllerLog})) {
+                try {
+                    Stop-BackendProcessTree
+                    Copy-Item $compiledExe $runtimeExe -Force
+                    $builtStamp = $pendingStamp
+                    [IO.File]::WriteAllText($stampFile, $builtStamp)
+                    Write-ControllerLog 'Backend build published.'
+                } catch {
+                    Write-ControllerLog "Publishing the backend build failed: $($_.Exception.Message); retrying in 60 seconds."
+                    $retryAt = [DateTime]::UtcNow.AddSeconds(60)
+                }
+                $pendingStamp = $null
+                Reset-TmsRestartDeferral -State $restartDeferral
             }
         }
         if ((!$server -or $server.HasExited) -and (Test-Path $runtimeExe)) {

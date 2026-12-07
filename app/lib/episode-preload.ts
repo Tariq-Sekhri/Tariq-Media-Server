@@ -15,17 +15,6 @@ export const canDirectPlayVideo = (info: VideoInfo, video: Pick<HTMLMediaElement
   return mime ? !!video.canPlayType(mime) : false;
 };
 
-// Stream-copied 8-bit H.264 starts in ~200ms as one continuous remux, so
-// preloading a truncated prefix would force an unnecessary mid-GOP splice.
-export const willStreamCopyVideo = (
-  info: VideoInfo,
-  video: Pick<HTMLMediaElement, "canPlayType"> | null,
-  subtitleStream: number | null,
-) => subtitleStream === null
-  && info.video_codec?.toLowerCase() === "h264"
-  && !(info.video_profile?.toLowerCase().includes("10"))
-  && canDirectPlayVideo(info, video);
-
 export const preferredAudioTrack = (tracks: AudioTrack[], language = "en") => {
   const normalize = (value: string) => ({ eng: "en", english: "en", jpn: "ja", japanese: "ja" }[value.trim().toLowerCase()] ?? value.trim().toLowerCase().split(/[-_]/)[0]);
   return tracks.find((track) => normalize(track.language) === normalize(language))
@@ -53,19 +42,49 @@ export const preloadSegments = (playlist: string, playlistUrl: string, seconds =
 export const cachedFragmentLoader = (
   BaseLoader: new (config: HlsConfig) => Loader<LoaderContext>,
   fragments: Map<string, ArrayBuffer>,
+  readDiskFragment?: (url: string) => Promise<ArrayBuffer | undefined>,
 ) => class extends BaseLoader {
   declare context: FragmentLoaderContext | null;
+  private lookup = 0;
+
+  abort() {
+    this.lookup++;
+    super.abort();
+  }
+
+  destroy() {
+    this.lookup++;
+    super.destroy();
+  }
+
   load(context: FragmentLoaderContext, config: LoaderConfiguration, callbacks: LoaderCallbacks<FragmentLoaderContext>) {
-    const data = fragments.get(context.url);
-    if (!data || context.rangeStart !== undefined || context.rangeEnd !== undefined) {
+    const loadNetwork = () => {
       super.load(context, config, callbacks as unknown as LoaderCallbacks<LoaderContext>);
+    };
+    if (context.rangeStart !== undefined || context.rangeEnd !== undefined) {
+      loadNetwork();
       return;
     }
-    this.context = context;
-    const now = performance.now();
-    Object.assign(this.stats, { loaded: data.byteLength, total: data.byteLength, chunkCount: 1 });
-    Object.assign(this.stats.loading, { start: now, first: now, end: now });
-    // hls.js may transfer the buffer to its worker. Keep our cached copy intact.
-    callbacks.onSuccess({ url: context.url, data: data.slice(0) }, this.stats, context, null);
+    const serve = (data: ArrayBuffer) => {
+      this.context = context;
+      const now = performance.now();
+      Object.assign(this.stats, { loaded: data.byteLength, total: data.byteLength, chunkCount: 1 });
+      Object.assign(this.stats.loading, { start: now, first: now, end: now });
+      callbacks.onSuccess({ url: context.url, data }, this.stats, context, null);
+    };
+    const data = fragments.get(context.url);
+    if (data) {
+      // The demuxer can transfer ownership of the bytes to its worker.
+      serve(data.slice(0));
+    } else if (readDiskFragment) {
+      const lookup = ++this.lookup;
+      void readDiskFragment(context.url).catch(() => undefined).then((cached) => {
+        if (lookup !== this.lookup) return;
+        if (cached) serve(cached);
+        else loadNetwork();
+      });
+    } else {
+      loadNetwork();
+    }
   }
 };

@@ -39,6 +39,8 @@ use walkdir::WalkDir;
 mod discovery;
 mod qbit;
 mod preview_discovery;
+mod playback_diagnostics;
+mod subtitle_ocr;
 mod uploads;
 mod watch_rooms;
 mod ytdlp_archive;
@@ -139,6 +141,8 @@ struct AppState {
     thumbnail_run_lock: Arc<tokio::sync::Mutex<()>>,
     thumbnail_control_notify: Arc<tokio::sync::Notify>,
     active_playback: Arc<tokio::sync::Mutex<HashMap<String, ActivePlayback>>>,
+    subtitle_text_dir: PathBuf,
+    subtitle_ocr: Arc<SubtitleOcrQueue>,
     watch_rooms: watch_rooms::SharedWatchRooms,
     library_duration_cache_path: PathBuf,
     library_duration_cache: Arc<tokio::sync::Mutex<HashMap<String, CachedLibraryDuration>>>,
@@ -831,8 +835,14 @@ struct PlaybackState {
     completed: bool,
 }
 
-fn default_playback_buffer_size_mb() -> u16 {
-    500
+/// Forward playback buffer in GB. 0 asks the player for the largest buffer
+/// the browser allows; explicit sizes cap it below that.
+fn default_playback_buffer_gb() -> u16 {
+    0
+}
+
+fn valid_playback_buffer_gb(value: u16) -> bool {
+    matches!(value, 0 | 1 | 2 | 5 | 10)
 }
 
 fn default_auto_next_enabled() -> bool {
@@ -917,8 +927,8 @@ struct PlaybackPreferences {
     intro_seconds: u32,
     #[serde(default)]
     ending_seconds: u32,
-    #[serde(default = "default_playback_buffer_size_mb")]
-    buffer_size_mb: u16,
+    #[serde(default = "default_playback_buffer_gb")]
+    buffer_gb: u16,
     #[serde(default = "default_image_seconds")]
     image_seconds: u32,
     #[serde(default)]
@@ -936,7 +946,7 @@ impl Default for PlaybackPreferences {
             captions_enabled: false,
             intro_seconds: 0,
             ending_seconds: 0,
-            buffer_size_mb: default_playback_buffer_size_mb(),
+            buffer_gb: default_playback_buffer_gb(),
             image_seconds: default_image_seconds(),
             load_all_items: false,
             caption_preferences: CaptionPreferences::default(),
@@ -1396,6 +1406,9 @@ struct SubtitlePathQuery {
 #[derive(Deserialize)]
 struct RemoteSubtitleQuery {
     url: String,
+    /// The library file the subtitles are shown over. When given, the cue
+    /// times are fitted to that file's own subtitle timing.
+    video_path: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1450,6 +1463,9 @@ struct SubtitleTrack {
     mode: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_index: Option<u32>,
+    /// Conversion progress (0-1) while an image track is being turned into text.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    progress: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -1467,7 +1483,9 @@ struct TranscodeQuery {
     video_path: String,
     quality: String,
     start: Option<f64>,
-    buffer_size_mb: Option<u16>,
+    /// The viewer's forward buffer preference (0 = browser maximum). FFmpeg
+    /// output is not limited by it; it is validated and logged for diagnosis.
+    buffer_gb: Option<u16>,
     session: Option<String>,
     attempt_id: Option<String>,
     audio_stream: Option<u32>,
@@ -1896,6 +1914,8 @@ async fn main() {
         thumbnail_run_lock: Arc::new(tokio::sync::Mutex::new(())),
         thumbnail_control_notify: Arc::new(tokio::sync::Notify::new()),
         active_playback: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+        subtitle_text_dir: data_root.join("subtitle-text"),
+        subtitle_ocr: Arc::new(SubtitleOcrQueue::default()),
         watch_rooms: Arc::new(watch_rooms::WatchRooms::default()),
         library_duration_cache_path,
         library_duration_cache: Arc::new(tokio::sync::Mutex::new(library_duration_cache)),
@@ -1916,6 +1936,22 @@ async fn main() {
     spawn_trickplay_cache_sweep(state.clone());
     spawn_background_indexer(state.clone());
     spawn_preview_discovery_worker(state.clone());
+    spawn_subtitle_ocr_worker(state.clone());
+    spawn_subtitle_ocr_backlog_scanner(state.clone());
+    playback_diagnostics::signal()
+        .load_settings(data_root.join("playback-throttle.json"))
+        .await;
+    playback_diagnostics::spawn_served_logger();
+    playback_diagnostics::spawn_runtime_stall_logger();
+    {
+        let state = state.clone();
+        playback_diagnostics::spawn_playback_end_watcher(move || {
+            state.trickplay_control_notify.notify_waiters();
+            state.thumbnail_control_notify.notify_waiters();
+            state.browser_media_control_notify.notify_waiters();
+            state.subtitle_ocr.notify.notify_waiters();
+        });
+    }
     watch_rooms::spawn_room_sweeper(state.watch_rooms.clone());
     for (library, config) in read_libraries(&state).await {
         schedule_browser_media_library(state.clone(), library.clone());
@@ -1933,6 +1969,7 @@ async fn main() {
     let app = Router::new()
         .merge(discovery::routes())
         .route("/api/health", get(health))
+        .route("/api/playback/active", get(playback_active))
         .route("/api/library", get(library))
         .route(
             "/api/libraries",
@@ -2031,6 +2068,15 @@ async fn main() {
         .route("/api/admin/processes/{id}/control", post(control_admin_process))
         .route("/api/client-errors", post(report_client_error))
         .route("/api/client-performance", post(report_client_performance))
+        .route("/api/playback-diagnostics", post(report_playback_diagnostics))
+        .route(
+            "/api/admin/playback-throttle",
+            get(admin_playback_throttle).put(update_admin_playback_throttle),
+        )
+        .route(
+            "/api/admin/users/{id}/playback-buffer",
+            get(admin_user_playback_buffer).put(update_admin_user_playback_buffer),
+        )
         .route("/api/admin/users", get(admin_users).post(create_admin_user))
         .route(
             "/api/admin/downloads",
@@ -2122,6 +2168,7 @@ async fn main() {
         .route("/api/subtitles", get(subtitles))
         .route("/api/subtitle", get(subtitle_file))
         .route("/api/embedded-subtitle", get(embedded_subtitle_file))
+        .route("/api/subtitle-text-status", get(subtitle_text_status))
         .route("/api/remote-subtitle", get(remote_subtitle_file))
         .route("/api/preview-frame", get(preview_frame))
         .route("/api/grid-thumb", get(grid_thumb))
@@ -2144,6 +2191,7 @@ async fn main() {
         // Every file and per-file endpoint is checked against the caller's
         // library access before it reaches a handler or static file service.
         .layer(axum::middleware::from_fn_with_state(state.clone(), file_access_guard))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), track_playback_transfer))
         .layer(axum::middleware::from_fn(record_endpoint_timing))
         // Library responses can be many megabytes of repetitive JSON. Mobile
         // WebViews otherwise spend most of startup transferring that payload.
@@ -3386,6 +3434,9 @@ async fn admin_processes(
             });
         }
     }
+    if let Some(process) = subtitle_ocr_admin_process(&state, idle).await {
+        processes.push(process);
+    }
     let queue_rank = |status: &str| match status {
         "running" | "downloading" => 0,
         "complete" => 2,
@@ -3485,6 +3536,34 @@ async fn control_admin_process(
             );
         }
         state.trickplay_control_notify.notify_waiters();
+        return StatusCode::ACCEPTED;
+    }
+    if id == "subtitle-text" {
+        if !matches!(request.action.as_str(), "stop" | "max" | "low") {
+            return StatusCode::BAD_REQUEST;
+        }
+        let pid = {
+            let mut queue = state.subtitle_ocr.state.lock().await;
+            match request.action.as_str() {
+                "stop" => queue.paused_until = Some(unix_now().saturating_add(60 * 60)),
+                "max" => {
+                    queue.max_speed = true;
+                    queue.paused_until = None;
+                }
+                _ => queue.max_speed = false,
+            }
+            queue.current.as_ref().filter(|current| !current.priority).and_then(|current| current.pid)
+        };
+        if request.action == "stop" {
+            if let Some(pid) = pid {
+                let _ = hidden_async_command("taskkill.exe")
+                    .args(["/PID", &pid.to_string(), "/T", "/F"])
+                    .output()
+                    .await;
+            }
+        }
+        tracing::info!(action = %request.action, reason = "admin_control", "Administrator changed subtitle text conversion");
+        state.subtitle_ocr.notify.notify_one();
         return StatusCode::ACCEPTED;
     }
     if let Some(library) = id.strip_prefix("browser-media:") {
@@ -3628,6 +3707,182 @@ async fn report_client_performance(
         "Browser performance measurement"
     );
     StatusCode::NO_CONTENT
+}
+
+/// Client connection samples from the player (about every 12 s while
+/// playing). See `playback_diagnostics` for the log format and grep recipes.
+async fn report_playback_diagnostics(
+    State(state): State<AppState>,
+    axum::extract::ConnectInfo(peer): axum::extract::ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+    Json(report): Json<playback_diagnostics::PlaybackDiagnosticsReport>,
+) -> StatusCode {
+    let Some(user) = authenticated_user(&state, &headers).await else {
+        return StatusCode::UNAUTHORIZED;
+    };
+    if report.session.trim().is_empty() || report.downloads.len() > 2_000 || report.stalls.len() > 200 {
+        return StatusCode::BAD_REQUEST;
+    }
+    if report.playing || report.stalled_now {
+        playback_diagnostics::signal().mark();
+    }
+    let network = playback_diagnostics::client_network(Some(peer.ip()), &headers);
+    let source_mbps = match safe_library_path(&state.library_root, &report.path) {
+        Ok(path) if !report.path.trim().is_empty() => playback_diagnostics::source_mbps(&path, report.duration).await,
+        _ => None,
+    };
+    playback_diagnostics::log_report(&report, user.id, network, source_mbps);
+    StatusCode::NO_CONTENT
+}
+
+/// Counts bytes and time to first byte for HLS segments and direct media
+/// ranges, and marks playback as active for the background-work throttle.
+async fn track_playback_transfer(
+    State(state): State<AppState>,
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let Some((kind, stream)) = playback_diagnostics::transfer_stream(request.uri().path()) else {
+        return next.run(request).await;
+    };
+    let started = Instant::now();
+    let peer = request
+        .extensions()
+        .get::<axum::extract::ConnectInfo<SocketAddr>>()
+        .map(|info| info.0.ip());
+    let network = playback_diagnostics::client_network(peer, request.headers());
+    let user_id = file_access(&state, request.headers())
+        .await
+        .map(|access| access.user.id)
+        .unwrap_or(0);
+    let response = next.run(request).await;
+    if !response.status().is_success() {
+        return response;
+    }
+    let (parts, body) = response.into_parts();
+    Response::from_parts(
+        parts,
+        playback_diagnostics::track_transfer(kind, stream, user_id, network, started, body),
+    )
+}
+
+async fn admin_playback_throttle(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    let user = authenticated_user(&state, &headers)
+        .await
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if !has_admin_capability(&user, |permissions| permissions.view_processes) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let signal = playback_diagnostics::signal();
+    Ok(Json(serde_json::json!({
+        "settings": signal.settings(),
+        "playback_active": signal.active(),
+    })))
+}
+
+async fn update_admin_playback_throttle(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(settings): Json<playback_diagnostics::ThrottleSettings>,
+) -> Result<Json<playback_diagnostics::ThrottleSettings>, StatusCode> {
+    let user = authenticated_user(&state, &headers)
+        .await
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if !user.is_admin {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if !settings.valid() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    playback_diagnostics::signal()
+        .save_settings(settings)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    state.trickplay_control_notify.notify_waiters();
+    state.thumbnail_control_notify.notify_waiters();
+    state.browser_media_control_notify.notify_waiters();
+    state.subtitle_ocr.notify.notify_waiters();
+    tracing::info!(
+        target: "tms_server::playback",
+        actor = %user.name,
+        mode = ?settings.mode,
+        limit_read_mb_per_sec = settings.limit_read_mb_per_sec,
+        "Background work during playback setting updated"
+    );
+    Ok(Json(settings))
+}
+
+#[derive(Deserialize, Serialize)]
+struct PlaybackBufferSetting {
+    /// Forward buffer in GB; 0 means the browser's maximum.
+    buffer_gb: u16,
+}
+
+async fn admin_user_playback_buffer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(user_id): AxumPath<u64>,
+) -> Result<Json<PlaybackBufferSetting>, StatusCode> {
+    let actor = authenticated_user(&state, &headers)
+        .await
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if !has_admin_capability(&actor, |permissions| permissions.view_users || permissions.edit_users) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let states = read_user_states(&state.user_state_path).await;
+    let buffer_gb = states
+        .users
+        .get(&user_id)
+        .map(|user| user.playback_preferences.buffer_gb)
+        .unwrap_or_else(default_playback_buffer_gb);
+    Ok(Json(PlaybackBufferSetting { buffer_gb }))
+}
+
+async fn update_admin_user_playback_buffer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(user_id): AxumPath<u64>,
+    Json(setting): Json<PlaybackBufferSetting>,
+) -> Result<Json<PlaybackBufferSetting>, StatusCode> {
+    let actor = authenticated_user(&state, &headers)
+        .await
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if !has_admin_capability(&actor, |permissions| permissions.edit_users) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if !valid_playback_buffer_gb(setting.buffer_gb) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let _guard = state.persistence_lock.lock().await;
+    let users = read_users(&state.users_path).await;
+    let target = users
+        .iter()
+        .find(|user| user.id == user_id)
+        .ok_or(StatusCode::NOT_FOUND)?;
+    if actor.id != user_id && !can_administer_user(&actor, target) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let mut states = read_user_states(&state.user_state_path).await;
+    states
+        .users
+        .entry(user_id)
+        .or_default()
+        .playback_preferences
+        .buffer_gb = setting.buffer_gb;
+    if write_user_states(&state.user_state_path, &states).await != StatusCode::NO_CONTENT {
+        return Err(StatusCode::INTERNAL_SERVER_ERROR);
+    }
+    tracing::info!(
+        target: "tms_server::playback",
+        actor = %actor.name,
+        user_id,
+        buffer_gb = setting.buffer_gb,
+        "Administrator set playback buffer"
+    );
+    Ok(Json(setting))
 }
 
 fn truncate_log_value(value: &str, max_chars: usize) -> String {
@@ -3819,7 +4074,7 @@ fn file_rule(path: &str, query: Option<&str>) -> FileRule {
     }
     let parameter = match path {
         "/api/grid-thumb" | "/api/subtitle" => "path",
-        "/api/preview-frame" | "/api/subtitles" | "/api/embedded-subtitle" | "/api/qualities"
+        "/api/preview-frame" | "/api/subtitles" | "/api/embedded-subtitle" | "/api/subtitle-text-status" | "/api/qualities"
         | "/api/transcode" | "/api/transcode/variant" | "/api/skip-segments" => "video_path",
         "/api/remote-subtitle" | "/api/title-metadata" => return FileRule::SignedIn,
         _ => return FileRule::Open,
@@ -4609,6 +4864,7 @@ async fn playback_activity(
     let mut active_playback = state.active_playback.lock().await;
     let playback_session = match activity.event.as_str() {
         "started" | "resumed" => {
+            playback_diagnostics::signal().mark();
             active_playback.insert(
                 activity_key,
                 ActivePlayback {
@@ -4625,7 +4881,12 @@ async fn playback_activity(
         _ => None,
     };
     drop(active_playback);
+    let lock_wait_started = Instant::now();
     let _guard = state.persistence_lock.lock().await;
+    let lock_wait_ms = lock_wait_started.elapsed().as_millis();
+    if lock_wait_ms >= 1000 {
+        tracing::warn!(lock_wait_ms, event = %activity.event, "Playback activity waited for the persistence lock");
+    }
     let mut states = read_user_states(&state.user_state_path).await;
     let user_state = states.users.entry(user.id).or_default();
     playback_progress::record(user_state, &activity, current_unix_timestamp());
@@ -5114,6 +5375,19 @@ async fn read_persisted_json<T: serde::de::DeserializeOwned>(path: &Path) -> Opt
 }
 
 async fn write_persisted_json<T: Serialize + serde::de::DeserializeOwned>(
+    path: &Path,
+    value: &T,
+) -> Result<(), StatusCode> {
+    let write_started = std::time::Instant::now();
+    let result = write_persisted_json_inner(path, value).await;
+    let elapsed_ms = write_started.elapsed().as_millis();
+    if elapsed_ms >= 1000 {
+        tracing::warn!(path = %path.display(), elapsed_ms, "Slow persisted JSON write");
+    }
+    result
+}
+
+async fn write_persisted_json_inner<T: Serialize + serde::de::DeserializeOwned>(
     path: &Path,
     value: &T,
 ) -> Result<(), StatusCode> {
@@ -7972,7 +8246,7 @@ fn valid_playback_preferences(preferences: &PlaybackPreferences) -> bool {
         && preferences.ending_seconds <= 600
         && preferences.image_seconds >= 1
         && preferences.image_seconds <= 300
-        && matches!(preferences.buffer_size_mb, 100 | 250 | 500)
+        && valid_playback_buffer_gb(preferences.buffer_gb)
         && preferences.caption_preferences.font_size >= 50
         && preferences.caption_preferences.font_size <= 200
         && is_caption_color(&preferences.caption_preferences.text_color)
@@ -8030,7 +8304,7 @@ async fn update_playback_preferences(
         intro_seconds = preferences.intro_seconds,
         ending_seconds = preferences.ending_seconds,
         image_seconds = preferences.image_seconds,
-        buffer_size_mb = preferences.buffer_size_mb,
+        buffer_gb = preferences.buffer_gb,
         "Playback preferences updated"
     );
     Ok(Json(preferences))
@@ -11879,9 +12153,14 @@ struct EmbeddedSubtitleStream {
     index: u32,
     language: String,
     label: String,
-    burn_in: bool,
+    /// Bitmap (PGS) track: needs text conversion, or burn-in as a fallback.
+    image: bool,
+    /// Image track that background OCR converts to text.
+    ocr: bool,
 }
 
+/// Probes the file's subtitle streams and returns the English tracks worth
+/// listing, labelled and ordered (see `subtitle_ocr::classify_subtitle_streams`).
 async fn embedded_subtitle_streams(state: &AppState, input: &Path) -> Vec<EmbeddedSubtitleStream> {
     let output = match hidden_async_command(&state.ffprobe_path)
         .args([
@@ -11890,7 +12169,7 @@ async fn embedded_subtitle_streams(state: &AppState, input: &Path) -> Vec<Embedd
             "-select_streams",
             "s",
             "-show_entries",
-            "stream=index,codec_name:stream_tags=language,title",
+            "stream=index,codec_name:stream_disposition=default,forced,hearing_impaired,comment:stream_tags",
             "-of",
             "json",
         ])
@@ -11915,64 +12194,100 @@ async fn embedded_subtitle_streams(state: &AppState, input: &Path) -> Vec<Embedd
             return Vec::new();
         }
     };
-    let streams = payload
-        .get("streams")
-        .and_then(Value::as_array)
+    let probed = parse_probed_subtitle_streams(&payload);
+    let tracks = subtitle_ocr::classify_subtitle_streams(&probed)
         .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    let detected_codecs = streams
-        .iter()
-        .filter_map(|stream| stream.get("codec_name").and_then(Value::as_str))
-        .collect::<Vec<_>>();
-    let tracks = streams
-        .into_iter()
-        .filter_map(|stream| {
-            let codec = stream.get("codec_name")?.as_str()?.to_ascii_lowercase();
-            // PGS is the Blu-ray image subtitle format used by the local Hunter
-            // × Hunter files. It belongs in the local caption picker too; the
-            // player can decide how to render it.
-            if !matches!(
-                codec.as_str(),
-                "subrip" | "webvtt" | "ass" | "ssa" | "hdmv_pgs_subtitle"
-            ) {
-                return None;
-            }
-            let index = stream.get("index")?.as_u64()?.try_into().ok()?;
-            let language = stream
-                .get("tags")
-                .and_then(|tags| tags.get("language"))
-                .and_then(Value::as_str)
-                .unwrap_or("und")
-                .to_owned();
-            if !matches!(language.to_ascii_lowercase().as_str(), "en" | "eng") {
-                return None;
-            }
-            let title = stream
-                .get("tags")
-                .and_then(|tags| tags.get("title"))
-                .and_then(Value::as_str)
-                .filter(|title| !title.trim().is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| language.clone());
-            Some(EmbeddedSubtitleStream {
-                index,
-                language,
-                label: format!(
-                    "{title} (Local{})",
-                    if codec == "hdmv_pgs_subtitle" { " PGS" } else { "" }
-                ),
-                burn_in: codec == "hdmv_pgs_subtitle",
-            })
+        .map(|track| EmbeddedSubtitleStream {
+            ocr: subtitle_ocr::wants_ocr(&track),
+            index: track.index,
+            language: track.language,
+            label: track.label,
+            image: track.image,
         })
         .collect::<Vec<_>>();
     tracing::info!(
         input = %input.display(),
-        embedded_streams = detected_codecs.len(),
-        codecs = ?detected_codecs,
-        usable_webvtt_tracks = tracks.len(),
+        embedded_streams = probed.len(),
+        codecs = ?probed.iter().map(|stream| stream.codec.as_str()).collect::<Vec<_>>(),
+        listed_tracks = tracks.len(),
         "Embedded caption streams inspected"
     );
+    tracks
+}
+
+fn parse_probed_subtitle_streams(payload: &Value) -> Vec<subtitle_ocr::ProbedSubtitleStream> {
+    payload
+        .get("streams")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|stream| {
+            let tags = stream.get("tags").and_then(Value::as_object);
+            // MKV statistics tags may carry a language suffix ("NUMBER_OF_FRAMES-eng").
+            let tag = |name: &str| {
+                let suffixed = format!("{name}-");
+                tags.and_then(|tags| {
+                    tags.iter()
+                        .find(|(key, _)| key.eq_ignore_ascii_case(name) || key.to_ascii_uppercase().starts_with(&suffixed.to_ascii_uppercase()))
+                        .and_then(|(_, value)| value.as_str())
+                })
+            };
+            let flag = |name: &str| {
+                stream
+                    .get("disposition")
+                    .and_then(|disposition| disposition.get(name))
+                    .and_then(Value::as_i64)
+                    .is_some_and(|value| value != 0)
+            };
+            Some(subtitle_ocr::ProbedSubtitleStream {
+                index: stream.get("index")?.as_u64()?.try_into().ok()?,
+                codec: stream.get("codec_name")?.as_str()?.to_ascii_lowercase(),
+                language: tag("language").unwrap_or("und").to_owned(),
+                title: tag("title").unwrap_or("").trim().to_owned(),
+                default: flag("default"),
+                forced: flag("forced"),
+                hearing_impaired: flag("hearing_impaired"),
+                comment: flag("comment"),
+                frames: tag("NUMBER_OF_FRAMES").and_then(|value| value.trim().parse().ok()),
+            })
+        })
+        .collect()
+}
+
+/// Embedded tracks for the caption menu. Converted image tracks are served as
+/// text; unconverted ones show progress and jump to the front of the queue.
+/// Burn-in is only offered when conversion is unavailable or failed.
+async fn embedded_subtitle_tracks(state: &AppState, video_path: &str, video: &Path) -> Vec<SubtitleTrack> {
+    let streams = embedded_subtitle_streams(state, video).await;
+    let key = subtitle_text_key(video_path, video).await;
+    let mut needs_conversion = false;
+    let mut tracks = Vec::with_capacity(streams.len());
+    for track in streams {
+        let url = format!(
+            "/api/embedded-subtitle?video_path={}&stream_index={}",
+            urlencoding::encode(video_path),
+            track.index
+        );
+        let (mode, stream_index, progress) = if !track.image {
+            (None, None, None)
+        } else if track.ocr && key.as_ref().is_some_and(|key| subtitle_text_path(state, key, track.index).is_file()) {
+            (None, None, None)
+        } else if track.ocr
+            && key.is_some()
+            && tesseract_path().is_some()
+            && !state.subtitle_ocr.has_failed(key.as_deref().unwrap_or_default()).await
+        {
+            needs_conversion = true;
+            let progress = state.subtitle_ocr.progress_for(video_path).await;
+            (Some("preparing".to_owned()), Some(track.index), Some(progress))
+        } else {
+            (Some("burn_in".to_owned()), Some(track.index), None)
+        };
+        tracks.push(SubtitleTrack { label: track.label, language: track.language, url, mode, stream_index, progress });
+    }
+    if needs_conversion {
+        state.subtitle_ocr.prioritize(video_path).await;
+    }
     tracks
 }
 
@@ -12024,30 +12339,15 @@ async fn subtitles(
                     url: format!("/api/subtitle?path={}", urlencoding::encode(&relative)),
                     mode: None,
                     stream_index: None,
+                    progress: None,
                 });
             }
         }
     }
-    for track in embedded_subtitle_streams(&state, &video).await {
-        tracks.push(SubtitleTrack {
-            label: track.label,
-            language: track.language,
-            url: format!(
-                "/api/embedded-subtitle?video_path={}&stream_index={}",
-                urlencoding::encode(&query.video_path),
-                track.index
-            ),
-            mode: track.burn_in.then(|| "burn_in".to_owned()),
-            stream_index: track.burn_in.then_some(track.index),
-        });
-    }
-    tracks.sort_by(|left, right| {
-        let left_is_english = matches!(left.language.as_str(), "en" | "eng");
-        let right_is_english = matches!(right.language.as_str(), "en" | "eng");
-        right_is_english
-            .cmp(&left_is_english)
-            .then_with(|| left.label.cmp(&right.label))
-    });
+    tracks.sort_by(|left, right| left.label.cmp(&right.label));
+    // Embedded tracks arrive already ordered (full, SDH, forced); keep that.
+    tracks.extend(embedded_subtitle_tracks(&state, &query.video_path, &video).await);
+    tracks.sort_by_key(|track| !matches!(track.language.as_str(), "en" | "eng"));
     let local_track_count = tracks.len();
 
     let remote_lookup = video
@@ -12148,6 +12448,7 @@ async fn subtitles(
                                         ),
                                         mode: None,
                                         stream_index: None,
+                                        progress: None,
                                     });
                                 }
                             }
@@ -12454,6 +12755,7 @@ async fn search_wyzie_subtitles(
             ),
             mode: None,
             stream_index: None,
+            progress: None,
         })
         .collect()
 }
@@ -12540,6 +12842,7 @@ async fn search_subdl_subtitles(
             url: format!("/api/remote-subtitle?url={}", urlencoding::encode(&url)),
             mode: None,
             stream_index: None,
+            progress: None,
         })
         .collect()
 }
@@ -12567,13 +12870,23 @@ async fn embedded_subtitle_file(
     Query(query): Query<EmbeddedSubtitleQuery>,
 ) -> Result<Response, StatusCode> {
     let video = safe_library_path(&state.library_root, &query.video_path)?;
-    if !video.is_file()
-        || !embedded_subtitle_streams(&state, &video)
-            .await
-            .iter()
-            .any(|stream| stream.index == query.stream_index)
-    {
+    if !video.is_file() {
         return Err(StatusCode::NOT_FOUND);
+    }
+    let Some(stream) = embedded_subtitle_streams(&state, &video)
+        .await
+        .into_iter()
+        .find(|stream| stream.index == query.stream_index)
+    else {
+        return Err(StatusCode::NOT_FOUND);
+    };
+    if stream.image {
+        // Image tracks are only served once converted to text.
+        let key = subtitle_text_key(&query.video_path, &video).await.ok_or(StatusCode::NOT_FOUND)?;
+        let vtt = tokio::fs::read_to_string(subtitle_text_path(&state, &key, stream.index))
+            .await
+            .map_err(|_| StatusCode::CONFLICT)?;
+        return Ok(vtt_response(vtt, "no-cache"));
     }
     let output = hidden_async_command(&state.ffmpeg_path)
         .args(["-v", "error", "-i"])
@@ -12618,7 +12931,267 @@ async fn remote_subtitle_file(
         .text()
         .await
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    Ok(subtitle_response(&source, "public, max-age=86400"))
+    let Some(video_path) = query.video_path.as_deref().filter(|path| !path.is_empty()) else {
+        return Ok(subtitle_response(&source, "public, max-age=86400"));
+    };
+    let video = safe_library_path(&state.library_root, video_path)?;
+    let vtt = normalize_subtitle_source(&source);
+    let reference = subtitle_reference_times(&state, video_path, &video).await?;
+    let vtt = match fit_subtitle_timing(&vtt_cue_starts(&vtt), &reference) {
+        Some((scale, offset)) => {
+            tracing::info!(video_path, scale, offset, reference_cues = reference.len(), "Retimed remote subtitles to the local file");
+            retime_vtt(&vtt, scale, offset)
+        }
+        None => vtt,
+    };
+    Ok(vtt_response(vtt, "private, no-cache"))
+}
+
+/// Display times of the file's own subtitles, sampled from a few windows.
+/// Downloaded subtitles are often timed for another release (a different
+/// frame rate or intro), so these act as the reference to fit them to.
+async fn subtitle_reference_times(
+    state: &AppState,
+    video_path: &str,
+    input: &Path,
+) -> Result<Vec<f64>, StatusCode> {
+    let metadata = tokio::fs::metadata(input).await.map_err(|_| StatusCode::NOT_FOUND)?;
+    let cache_path = state.subtitle_text_dir.join("timing-v1").join(format!(
+        "{}.json",
+        media_cache_key(video_path, &metadata)
+    ));
+    if let Some(times) = read_persisted_json(&cache_path).await {
+        return Ok(times);
+    }
+
+    let times = match tokio::time::timeout(
+        Duration::from_secs(15),
+        probe_subtitle_reference_times(state, input),
+    )
+    .await
+    {
+        Ok(Ok(times)) => times,
+        Ok(Err(error)) => {
+            tracing::warn!(video_path, %error, "Could not sample local subtitle timing");
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+        Err(_) => {
+            tracing::warn!(video_path, "Timed out sampling local subtitle timing");
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+    };
+    if let Err(status) = write_persisted_json(&cache_path, &times).await {
+        tracing::warn!(video_path, %status, "Could not cache local subtitle timing");
+    }
+    Ok(times)
+}
+
+async fn probe_subtitle_reference_times(state: &AppState, input: &Path) -> Result<Vec<f64>, std::io::Error> {
+    let duration = hidden_async_command(&state.ffprobe_path)
+        .args(["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1"])
+        .arg(input)
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    if !duration.status.success() {
+        return Err(std::io::Error::other("Could not read media duration"));
+    }
+    let duration = String::from_utf8_lossy(&duration.stdout)
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| std::io::Error::other("Media duration was invalid"))?;
+    if duration < 600.0 {
+        return Ok(Vec::new());
+    }
+    // ffprobe still reads the interleaved video packets in each window.
+    // Short windows at widely separated points are enough to measure drift.
+    let window = 75.0_f64.min(duration / 6.0);
+    let intervals = [0.12, 0.45, 0.78]
+        .iter()
+        .map(|fraction| format!("{:.0}%+{:.0}", duration * fraction, window))
+        .collect::<Vec<_>>()
+        .join(",");
+    // Use the subtitle track with the most captions: sparse tracks (forced
+    // or signs only) give little to fit against and are slow to sample,
+    // because the probe reads on until their next packet.
+    let streams = hidden_async_command(&state.ffprobe_path)
+        .args(["-v", "error", "-select_streams", "s", "-show_entries", "stream=index,codec_name:stream_disposition=comment:stream_tags", "-of", "json"])
+        .arg(input)
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    if !streams.status.success() {
+        return Err(std::io::Error::other("Could not inspect subtitle streams"));
+    }
+    let streams: Value = serde_json::from_slice(&streams.stdout)
+        .map_err(|_| std::io::Error::other("Subtitle stream metadata was invalid"))?;
+    let Some((index, image_based)) = streams.get("streams")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|stream| {
+            let codec = stream.get("codec_name")?.as_str()?;
+            if !matches!(codec, "subrip" | "webvtt" | "ass" | "ssa" | "mov_text" | "hdmv_pgs_subtitle") {
+                return None;
+            }
+            // Commentary tracks caption a different soundtrack.
+            let commentary = stream.pointer("/disposition/comment").and_then(Value::as_u64) == Some(1)
+                || stream
+                    .pointer("/tags/title")
+                    .and_then(Value::as_str)
+                    .is_some_and(|title| title.to_ascii_lowercase().contains("comment"));
+            if commentary {
+                return None;
+            }
+            let captions = stream
+                .get("tags")
+                .and_then(Value::as_object)
+                .and_then(|tags| {
+                    tags.iter()
+                        .find(|(key, _)| key.to_ascii_uppercase().starts_with("NUMBER_OF_FRAMES"))
+                        .and_then(|(_, value)| value.as_str()?.parse::<u64>().ok())
+                })
+                .unwrap_or(0);
+            Some((captions, stream.get("index")?.as_u64()?, codec == "hdmv_pgs_subtitle"))
+        })
+        .max_by_key(|(captions, _, _)| *captions)
+        .map(|(_, index, image_based)| (index, image_based))
+    else {
+        return Ok(Vec::new());
+    };
+    let output = hidden_async_command(&state.ffprobe_path)
+        .args(["-v", "error", "-select_streams", &index.to_string(), "-read_intervals", &intervals])
+        .args(["-show_entries", "packet=pts_time,size", "-of", "csv=p=0"])
+        .arg(input)
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    if !output.status.success() {
+        return Err(std::io::Error::other("Could not read subtitle timing packets"));
+    }
+    // PGS also sends small packets that clear the screen; only the larger
+    // ones start a caption.
+    let minimum_size = if image_based { 200 } else { 0 };
+    let mut times = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let (time, size) = line.trim().split_once(',')?;
+            let size = size.trim().parse::<u64>().ok()?;
+            (size > minimum_size).then(|| time.trim().parse::<f64>().ok()).flatten().filter(|time| time.is_finite())
+        })
+        .collect::<Vec<_>>();
+    times.sort_by(f64::total_cmp);
+    times.dedup_by(|a, b| (*a - *b).abs() < 0.05);
+    Ok(times)
+}
+
+/// Finds the frame-rate scale and offset that best map `cues` onto
+/// `reference`, or `None` when the cues already line up or nothing fits.
+fn fit_subtitle_timing(cues: &[f64], reference: &[f64]) -> Option<(f64, f64)> {
+    const MAX_SHIFT: f64 = 90.0;
+    const TOLERANCE: f64 = 0.3;
+    if cues.len() < 20 || reference.len() < 20 {
+        return None;
+    }
+    let mut cues = cues.to_vec();
+    cues.sort_by(f64::total_cmp);
+    let ntsc = 24000.0 / 1001.0;
+    let scales = [1.0, 1001.0 / 1000.0, 1000.0 / 1001.0, 25.0 / ntsc, ntsc / 25.0, 25.0 / 24.0, 24.0 / 25.0];
+    let hits = |scale: f64, offset: f64| -> (usize, f64) {
+        let mut count = 0;
+        let mut residual_sum = 0.0;
+        for &time in reference {
+            let source = (time - offset) / scale;
+            let index = cues.partition_point(|&cue| cue < source);
+            let nearest = [index.checked_sub(1), Some(index)]
+                .into_iter()
+                .flatten()
+                .filter_map(|i| cues.get(i))
+                .map(|&cue| time - (cue * scale + offset))
+                .min_by(|a, b| a.abs().total_cmp(&b.abs()));
+            if let Some(residual) = nearest.filter(|residual| residual.abs() <= TOLERANCE) {
+                count += 1;
+                residual_sum += residual;
+            }
+        }
+        (count, residual_sum)
+    };
+    let mut best: Option<(usize, f64, f64)> = None;
+    for scale in scales {
+        // Vote for offsets in 0.1 s bins from every nearby cue pair.
+        let bins = (MAX_SHIFT * 20.0) as usize + 1;
+        let mut votes = vec![0_u32; bins];
+        for &time in reference {
+            let low = cues.partition_point(|&cue| cue * scale < time - MAX_SHIFT);
+            for &cue in cues[low..].iter().take_while(|&&cue| cue * scale <= time + MAX_SHIFT) {
+                let bin = ((time - cue * scale + MAX_SHIFT) * 10.0).round() as usize;
+                if bin < bins {
+                    votes[bin] += 1;
+                }
+            }
+        }
+        // Several offsets can have the same peak, particularly when the
+        // subtitle cadence repeats. Compare their actual cue matches and
+        // prefer the smallest shift when two fits align equally many cues.
+        for (bin, _) in votes.iter().enumerate().filter(|&(_, &votes)| votes > 0) {
+            let offset = bin as f64 / 10.0 - MAX_SHIFT;
+            let (count, residual_sum) = hits(scale, offset);
+            let refined = offset + residual_sum / count.max(1) as f64;
+            if best.is_none_or(|(best_count, _, best_offset)| {
+                count > best_count || (count == best_count && refined.abs() < best_offset.abs())
+            }) {
+                best = Some((count, scale, refined));
+            }
+        }
+    }
+    let (count, scale, offset) = best?;
+    let (unchanged, _) = hits(1.0, 0.0);
+    let enough = count * 10 >= reference.len() * 4;
+    let better = count > unchanged + unchanged / 10 + 2;
+    (enough && better).then_some((scale, offset))
+}
+
+fn vtt_timestamp_seconds(value: &str) -> Option<f64> {
+    let mut seconds = 0.0;
+    for part in value.trim().split(':') {
+        seconds = seconds * 60.0 + part.parse::<f64>().ok()?;
+    }
+    Some(seconds)
+}
+
+fn format_vtt_timestamp(seconds: f64) -> String {
+    let millis = (seconds.max(0.0) * 1000.0).round() as u64;
+    format!("{:02}:{:02}:{:02}.{:03}", millis / 3_600_000, millis / 60_000 % 60, millis / 1000 % 60, millis % 1000)
+}
+
+fn vtt_cue_starts(vtt: &str) -> Vec<f64> {
+    vtt.lines()
+        .filter_map(|line| line.split_once(" --> "))
+        .filter_map(|(start, _)| vtt_timestamp_seconds(start))
+        .collect()
+}
+
+fn retime_vtt(vtt: &str, scale: f64, offset: f64) -> String {
+    vtt.lines()
+        .map(|line| {
+            let Some((start, rest)) = line.split_once(" --> ") else {
+                return line.to_owned();
+            };
+            let (end, settings) = rest.split_once(' ').map_or((rest, ""), |(end, settings)| (end, settings));
+            match (vtt_timestamp_seconds(start), vtt_timestamp_seconds(end)) {
+                (Some(start), Some(end)) => {
+                    let separator = if settings.is_empty() { "" } else { " " };
+                    format!(
+                        "{} --> {}{separator}{settings}",
+                        format_vtt_timestamp(start * scale + offset),
+                        format_vtt_timestamp(end * scale + offset)
+                    )
+                }
+                _ => line.to_owned(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn is_allowed_remote_subtitle_url(value: &str) -> bool {
@@ -12636,6 +13209,21 @@ fn is_allowed_remote_subtitle_url(value: &str) -> bool {
 }
 
 fn subtitle_response(source: &str, cache_control: &'static str) -> Response {
+    vtt_response(normalize_subtitle_source(source), cache_control)
+}
+
+fn vtt_response(vtt: String, cache_control: &'static str) -> Response {
+    (
+        [
+            ("content-type", "text/vtt; charset=utf-8"),
+            ("cache-control", cache_control),
+        ],
+        vtt,
+    )
+        .into_response()
+}
+
+fn normalize_subtitle_source(source: &str) -> String {
     let normalized = source.trim_start_matches('\u{feff}').replace("\r\n", "\n");
     let converted = normalized
         .lines()
@@ -12648,19 +13236,11 @@ fn subtitle_response(source: &str, cache_control: &'static str) -> Response {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    let vtt = if converted.trim_start().starts_with("WEBVTT") {
+    if converted.trim_start().starts_with("WEBVTT") {
         converted
     } else {
         format!("WEBVTT\n\n{converted}")
-    };
-    (
-        [
-            ("content-type", "text/vtt; charset=utf-8"),
-            ("cache-control", cache_control),
-        ],
-        vtt,
-    )
-        .into_response()
+    }
 }
 
 fn safe_library_path(root: &Path, relative: &str) -> Result<PathBuf, StatusCode> {
@@ -12790,7 +13370,7 @@ async fn preview_frame(
         let embedded = embedded_subtitle_streams(&state, &input).await;
         if !embedded
             .iter()
-            .any(|track| track.index == subtitle_stream && track.burn_in)
+            .any(|track| track.index == subtitle_stream && track.image)
         {
             return Err(StatusCode::BAD_REQUEST);
         }
@@ -12800,6 +13380,17 @@ async fn preview_frame(
             .join(format!("subtitle-{subtitle_stream}"));
         let frame = subtitle_dir.join(format!("{frame_index:08}.jpg"));
         if !frame.is_file() {
+            // Subtitle overlays are rendered on demand. Allow one extraction at
+            // a time and skip (not queue) hovers that arrive meanwhile, so a
+            // scrub cannot fan out into many ffmpeg processes.
+            static PREVIEW_EXTRACTION: std::sync::OnceLock<tokio::sync::Semaphore> =
+                std::sync::OnceLock::new();
+            let Ok(_extraction) = PREVIEW_EXTRACTION
+                .get_or_init(|| tokio::sync::Semaphore::new(1))
+                .try_acquire()
+            else {
+                return Err(StatusCode::SERVICE_UNAVAILABLE);
+            };
             tokio::fs::create_dir_all(&subtitle_dir)
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -12830,9 +13421,12 @@ async fn preview_frame(
                     "5",
                 ])
                 .arg(&temporary);
-            let output = command
-                .output()
+            // A dropped (stale) request kills its extraction, and a slow one
+            // is capped instead of holding the only extraction slot.
+            command.kill_on_drop(true);
+            let output = tokio::time::timeout(Duration::from_secs(8), command.output())
                 .await
+                .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
                 .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
             if !output.status.success() || !temporary.is_file() {
                 let _ = tokio::fs::remove_file(&temporary).await;
@@ -12913,6 +13507,667 @@ fn grid_thumb_key(path: &str, metadata: &std::fs::Metadata) -> String {
         "{GRID_THUMB_CACHE_VERSION}-{}",
         media_cache_key(&logical_path, metadata)
     )
+}
+
+// ---------------------------------------------------------------------------
+// Image subtitle (PGS) to text conversion.
+//
+// Bitmap subtitles are OCR'd once in the background and cached as WebVTT in
+// the data directory, so the player renders them like any other text track.
+// The library backlog only runs while the computer is idle and nobody is
+// playing; a file somebody opens jumps the queue and runs at idle CPU priority.
+// ---------------------------------------------------------------------------
+
+const SUBTITLE_TEXT_VERSION: &str = "ocr-v2";
+const SUBTITLE_OCR_BATCH: usize = 40;
+const SUBTITLE_OCR_RESCAN: Duration = Duration::from_secs(30 * 60);
+const SUBTITLE_OCR_EXTRACT_SHARE: f64 = 0.3;
+
+#[derive(Default)]
+struct SubtitleOcrQueue {
+    state: tokio::sync::Mutex<SubtitleOcrState>,
+    notify: tokio::sync::Notify,
+}
+
+#[derive(Default)]
+struct SubtitleOcrState {
+    priority: std::collections::VecDeque<String>,
+    backlog: std::collections::VecDeque<String>,
+    /// Cache keys already queued by the backlog scanner in this process.
+    queued_keys: HashSet<String>,
+    /// Cache keys whose conversion failed; these fall back to burn-in.
+    failed: HashSet<String>,
+    current: Option<SubtitleOcrCurrent>,
+    paused_until: Option<u64>,
+    max_speed: bool,
+    converted_files: usize,
+    converted_tracks: usize,
+}
+
+struct SubtitleOcrCurrent {
+    video_path: String,
+    priority: bool,
+    stage: &'static str,
+    progress: f64,
+    pid: Option<u32>,
+    started_at: u64,
+}
+
+enum SubtitleOcrOutcome {
+    Converted(usize),
+    NothingToDo,
+    Preempted,
+    Failed(String),
+}
+
+impl SubtitleOcrQueue {
+    async fn has_failed(&self, key: &str) -> bool {
+        self.state.lock().await.failed.contains(key)
+    }
+
+    async fn progress_for(&self, video_path: &str) -> f64 {
+        self.state
+            .lock()
+            .await
+            .current
+            .as_ref()
+            .filter(|current| current.video_path == video_path)
+            .map_or(0.0, |current| current.progress)
+    }
+
+    /// Moves a file someone is watching to the front of the queue.
+    async fn prioritize(&self, video_path: &str) {
+        let mut state = self.state.lock().await;
+        if state.current.as_ref().is_some_and(|current| current.video_path == video_path) {
+            return;
+        }
+        state.backlog.retain(|path| path != video_path);
+        state.priority.retain(|path| path != video_path);
+        state.priority.push_front(video_path.to_owned());
+        drop(state);
+        self.notify.notify_one();
+    }
+
+    async fn update(&self, stage: &'static str, progress: f64, pid: Option<u32>) {
+        if let Some(current) = self.state.lock().await.current.as_mut() {
+            current.stage = stage;
+            current.progress = progress.clamp(0.0, 1.0);
+            current.pid = pid;
+        }
+    }
+}
+
+async fn subtitle_text_key(video_path: &str, video: &Path) -> Option<String> {
+    let metadata = tokio::fs::metadata(video).await.ok()?;
+    Some(format!("{SUBTITLE_TEXT_VERSION}-{}", media_cache_key(video_path, &metadata)))
+}
+
+fn subtitle_text_path(state: &AppState, key: &str, stream_index: u32) -> PathBuf {
+    state.subtitle_text_dir.join(key).join(format!("stream-{stream_index}.vtt"))
+}
+
+fn tesseract_path() -> Option<&'static Path> {
+    static PATH: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        if let Some(path) = env::var_os("TMS_TESSERACT").map(PathBuf::from).filter(|path| path.is_file()) {
+            return Some(path);
+        }
+        let installed = PathBuf::from(r"C:\Program Files\Tesseract-OCR\tesseract.exe");
+        if installed.is_file() {
+            return Some(installed);
+        }
+        env::var_os("PATH").and_then(|paths| {
+            env::split_paths(&paths)
+                .flat_map(|dir| [dir.join("tesseract.exe"), dir.join("tesseract")])
+                .find(|path| path.is_file())
+        })
+    })
+    .as_deref()
+}
+
+fn low_priority_command(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
+    let mut command = hidden_async_command(program);
+    #[cfg(windows)]
+    command.as_std_mut().creation_flags(0x0800_0000 | IDLE_PRIORITY_CLASS);
+    command.kill_on_drop(true);
+    command
+}
+
+/// Whether a running job should stop: backlog work yields to files someone is
+/// waiting on, to playback and other activity, and to an administrator pause.
+async fn subtitle_ocr_should_yield(state: &AppState, priority: bool) -> bool {
+    if priority {
+        return false;
+    }
+    let (waiting, paused, max_speed) = {
+        let queue = state.subtitle_ocr.state.lock().await;
+        (
+            !queue.priority.is_empty(),
+            queue.paused_until.is_some_and(|until| until > unix_now()),
+            queue.max_speed,
+        )
+    };
+    waiting
+        || paused
+        || (playback_in_progress(state).await && playback_diagnostics::signal().pauses_background())
+        || (!max_speed && !trickplay_idle_window(state).await)
+}
+
+async fn next_subtitle_ocr_job(state: &AppState) -> (String, bool) {
+    loop {
+        let backlog_ready = {
+            let mut queue = state.subtitle_ocr.state.lock().await;
+            if let Some(path) = queue.priority.pop_front() {
+                return (path, true);
+            }
+            !queue.backlog.is_empty() && !queue.paused_until.is_some_and(|until| until > unix_now())
+        };
+        if backlog_ready && !subtitle_ocr_should_yield(state, false).await {
+            if let Some(path) = state.subtitle_ocr.state.lock().await.backlog.pop_front() {
+                return (path, false);
+            }
+        }
+        tokio::select! {
+            _ = state.subtitle_ocr.notify.notified() => {},
+            _ = tokio::time::sleep(Duration::from_secs(60)) => {},
+        }
+    }
+}
+
+fn spawn_subtitle_ocr_worker(state: AppState) {
+    supervise("subtitle-ocr", move || {
+        let state = state.clone();
+        async move {
+            loop {
+                let (video_path, priority) = next_subtitle_ocr_job(&state).await;
+                let started = Instant::now();
+                state.subtitle_ocr.state.lock().await.current = Some(SubtitleOcrCurrent {
+                    video_path: video_path.clone(),
+                    priority,
+                    stage: "Checking tracks",
+                    progress: 0.0,
+                    pid: None,
+                    started_at: unix_now(),
+                });
+                let outcome = convert_video_subtitles(&state, &video_path, priority).await;
+                let mut queue = state.subtitle_ocr.state.lock().await;
+                queue.current = None;
+                match outcome {
+                    SubtitleOcrOutcome::Converted(tracks) => {
+                        queue.converted_files += 1;
+                        queue.converted_tracks += tracks;
+                        tracing::info!(video_path = %video_path, tracks, priority, seconds = started.elapsed().as_secs_f64(), "Converted image subtitles to text");
+                    }
+                    SubtitleOcrOutcome::NothingToDo => {}
+                    SubtitleOcrOutcome::Preempted => {
+                        tracing::info!(video_path = %video_path, "Paused image subtitle conversion for other activity");
+                        if !queue.backlog.contains(&video_path) && !queue.priority.contains(&video_path) {
+                            queue.backlog.push_front(video_path);
+                        }
+                    }
+                    SubtitleOcrOutcome::Failed(error) => {
+                        tracing::warn!(video_path = %video_path, %error, "Image subtitle conversion failed; burn-in remains available");
+                    }
+                }
+            }
+        }
+    });
+}
+
+/// Queues every library file that may carry image subtitles. Files that were
+/// already checked have a `complete` marker, so a rescan is only a directory walk.
+fn spawn_subtitle_ocr_backlog_scanner(state: AppState) {
+    supervise("subtitle-ocr-backlog", move || {
+        let state = state.clone();
+        async move {
+            tokio::time::sleep(Duration::from_secs(120)).await;
+            loop {
+                if tesseract_path().is_some() {
+                    let libraries = read_libraries(&state).await.into_keys().collect::<Vec<_>>();
+                    let library_root = state.library_root.clone();
+                    let text_dir = state.subtitle_text_dir.clone();
+                    let scanned = tokio::task::spawn_blocking(move || scan_subtitle_ocr_candidates(&library_root, &libraries, &text_dir))
+                        .await
+                        .unwrap_or_default();
+                    let (pending, valid_keys) = scanned;
+                    let mut queued = 0;
+                    {
+                        let mut queue = state.subtitle_ocr.state.lock().await;
+                        for (video_path, key) in pending {
+                            if queue.failed.contains(&key) || !queue.queued_keys.insert(key) {
+                                continue;
+                            }
+                            if !queue.priority.contains(&video_path) && !queue.backlog.contains(&video_path) {
+                                queue.backlog.push_back(video_path);
+                                queued += 1;
+                            }
+                        }
+                    }
+                    if queued > 0 {
+                        tracing::info!(queued, "Queued library files for image subtitle conversion");
+                        state.subtitle_ocr.notify.notify_one();
+                    }
+                    // Drop text converted for files that changed or were removed.
+                    if let Ok(mut entries) = tokio::fs::read_dir(&state.subtitle_text_dir).await {
+                        while let Ok(Some(entry)) = entries.next_entry().await {
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            if name.starts_with("ocr-") && !valid_keys.contains(&name) {
+                                let _ = tokio::fs::remove_dir_all(entry.path()).await;
+                            }
+                        }
+                    }
+                }
+                tokio::time::sleep(SUBTITLE_OCR_RESCAN).await;
+            }
+        }
+    });
+}
+
+fn scan_subtitle_ocr_candidates(
+    library_root: &Path,
+    libraries: &[String],
+    text_dir: &Path,
+) -> (Vec<(String, String)>, HashSet<String>) {
+    let mut pending = Vec::new();
+    let mut valid = HashSet::new();
+    for library in libraries {
+        for entry in WalkDir::new(library_root.join(library)).follow_links(true).into_iter().filter_map(Result::ok) {
+            let path = entry.path();
+            let container = path
+                .extension()
+                .and_then(|extension| extension.to_str())
+                .is_some_and(|extension| matches!(extension.to_ascii_lowercase().as_str(), "mkv" | "m2ts" | "mts"));
+            if !entry.file_type().is_file() || !container {
+                continue;
+            }
+            let (Ok(relative), Ok(metadata)) = (path.strip_prefix(library_root), entry.metadata()) else { continue };
+            let video_path = relative.to_string_lossy().replace('\\', "/");
+            let key = format!("{SUBTITLE_TEXT_VERSION}-{}", media_cache_key(&video_path, &metadata));
+            if !text_dir.join(&key).join("complete").is_file() {
+                pending.push((video_path, key.clone()));
+            }
+            valid.insert(key);
+        }
+    }
+    (pending, valid)
+}
+
+async fn probe_duration_seconds(state: &AppState, input: &Path) -> Option<f64> {
+    let output = hidden_async_command(&state.ffprobe_path)
+        .args(["-v", "error", "-show_entries", "format=duration", "-of", "default=nw=1:nk=1"])
+        .arg(input)
+        .output()
+        .await
+        .ok()?;
+    String::from_utf8_lossy(&output.stdout).trim().parse::<f64>().ok().filter(|value| *value > 0.0)
+}
+
+async fn convert_video_subtitles(state: &AppState, video_path: &str, priority: bool) -> SubtitleOcrOutcome {
+    let Ok(input) = safe_library_path(&state.library_root, video_path) else {
+        return SubtitleOcrOutcome::NothingToDo;
+    };
+    let Some(key) = subtitle_text_key(video_path, &input).await else {
+        return SubtitleOcrOutcome::NothingToDo;
+    };
+    let output_dir = state.subtitle_text_dir.join(&key);
+    if output_dir.join("complete").is_file() {
+        return SubtitleOcrOutcome::NothingToDo;
+    }
+    let Some(tesseract) = tesseract_path() else {
+        return SubtitleOcrOutcome::Failed("Tesseract OCR is not installed".to_owned());
+    };
+    let streams = embedded_subtitle_streams(state, &input)
+        .await
+        .into_iter()
+        .filter(|stream| stream.ocr && !subtitle_text_path(state, &key, stream.index).is_file())
+        .map(|stream| stream.index)
+        .collect::<Vec<_>>();
+    let finish = |dir: PathBuf| async move {
+        let _ = tokio::fs::create_dir_all(&dir).await;
+        let _ = tokio::fs::write(dir.join("complete"), b"").await;
+    };
+    if streams.is_empty() {
+        finish(output_dir).await;
+        return SubtitleOcrOutcome::NothingToDo;
+    }
+    let work_dir = output_dir.join("work");
+    let _ = tokio::fs::remove_dir_all(&work_dir).await;
+    if let Err(error) = tokio::fs::create_dir_all(&work_dir).await {
+        return SubtitleOcrOutcome::Failed(format!("Could not create the work folder: {error}"));
+    }
+    let outcome = convert_subtitle_streams(state, &input, &key, &streams, &work_dir, tesseract, priority).await;
+    let _ = tokio::fs::remove_dir_all(&work_dir).await;
+    match outcome {
+        SubtitleOcrOutcome::Converted(count) => {
+            finish(output_dir).await;
+            SubtitleOcrOutcome::Converted(count)
+        }
+        SubtitleOcrOutcome::Failed(error) => {
+            state.subtitle_ocr.state.lock().await.failed.insert(key);
+            SubtitleOcrOutcome::Failed(error)
+        }
+        other => other,
+    }
+}
+
+async fn convert_subtitle_streams(
+    state: &AppState,
+    input: &Path,
+    key: &str,
+    streams: &[u32],
+    work_dir: &Path,
+    tesseract: &Path,
+    priority: bool,
+) -> SubtitleOcrOutcome {
+    use tokio::io::AsyncBufReadExt;
+
+    // 1. Copy the subtitle packets out in one demux pass.
+    let duration = probe_duration_seconds(state, input).await;
+    let mut command = low_priority_command(&state.ffmpeg_path);
+    command.args(["-v", "error", "-nostdin", "-y", "-progress", "pipe:1", "-nostats", "-i"]).arg(input);
+    for stream in streams {
+        command
+            .args(["-map", &format!("0:{stream}"), "-c", "copy", "-f", "sup"])
+            .arg(work_dir.join(format!("stream-{stream}.sup")));
+    }
+    command.stdout(std::process::Stdio::piped()).stderr(std::process::Stdio::piped());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return SubtitleOcrOutcome::Failed(format!("Could not start FFmpeg: {error}")),
+    };
+    state.subtitle_ocr.update("Reading subtitles", 0.0, child.id()).await;
+    let mut lines = tokio::io::BufReader::new(child.stdout.take().expect("piped stdout")).lines();
+    let mut check = tokio::time::interval(Duration::from_secs(2));
+    loop {
+        tokio::select! {
+            line = lines.next_line() => match line {
+                Ok(Some(line)) => {
+                    if let (Some(micros), Some(duration)) = (line.strip_prefix("out_time_us=").and_then(|value| value.trim().parse::<f64>().ok()), duration) {
+                        let fraction = (micros / 1_000_000.0 / duration).clamp(0.0, 1.0);
+                        state.subtitle_ocr.update("Reading subtitles", fraction * SUBTITLE_OCR_EXTRACT_SHARE, child.id()).await;
+                    }
+                }
+                _ => break,
+            },
+            _ = check.tick() => {
+                if subtitle_ocr_should_yield(state, priority).await {
+                    let _ = child.start_kill();
+                    let _ = child.wait().await;
+                    return SubtitleOcrOutcome::Preempted;
+                }
+            }
+        }
+    }
+    let status = child.wait().await;
+    if !status.as_ref().is_ok_and(|status| status.success()) {
+        let mut stderr = String::new();
+        if let Some(mut pipe) = child.stderr.take() {
+            use tokio::io::AsyncReadExt;
+            let _ = pipe.read_to_string(&mut stderr).await;
+        }
+        return SubtitleOcrOutcome::Failed(format!("FFmpeg could not extract subtitles: {}", stderr.trim()));
+    }
+
+    // 2. Decode the bitmaps and OCR each distinct image once.
+    let mut parsed = Vec::new();
+    for stream in streams {
+        let path = work_dir.join(format!("stream-{stream}.sup"));
+        let events = tokio::task::spawn_blocking(move || {
+            std::fs::read(&path).map(|data| subtitle_ocr::parse_pgs(&data)).unwrap_or_default()
+        })
+        .await
+        .unwrap_or_default();
+        parsed.push((*stream, events));
+    }
+    let mut images: Vec<(usize, usize, Vec<u8>)> = Vec::new();
+    let mut image_ids: HashMap<u64, usize> = HashMap::new();
+    let mut placements: Vec<(u32, Vec<(u64, u64, Vec<(u16, u16, Option<usize>)>)>)> = Vec::new();
+    for (stream, events) in &parsed {
+        let mut cues = Vec::with_capacity(events.len());
+        for event in events {
+            let parts = event
+                .bitmaps
+                .iter()
+                .map(|bitmap| {
+                    let image = subtitle_ocr::prepare_for_ocr(bitmap).map(|prepared| {
+                        let mut hasher = DefaultHasher::new();
+                        prepared.hash(&mut hasher);
+                        let hash = hasher.finish();
+                        *image_ids.entry(hash).or_insert_with(|| {
+                            images.push(prepared);
+                            images.len() - 1
+                        })
+                    });
+                    (bitmap.y, bitmap.x, image)
+                })
+                .collect::<Vec<_>>();
+            cues.push((event.start_ms, event.end_ms, parts));
+        }
+        placements.push((*stream, cues));
+    }
+    drop(parsed);
+
+    let mut texts: Vec<String> = Vec::with_capacity(images.len());
+    for (batch_number, batch) in images.chunks(SUBTITLE_OCR_BATCH).enumerate() {
+        // Backlog work waits out playback here instead of discarding progress,
+        // but still hands over to a file somebody is waiting on.
+        if !priority {
+            loop {
+                let (waiting, paused) = {
+                    let queue = state.subtitle_ocr.state.lock().await;
+                    (!queue.priority.is_empty(), queue.paused_until.is_some_and(|until| until > unix_now()))
+                };
+                if waiting || paused {
+                    return SubtitleOcrOutcome::Preempted;
+                }
+                if !subtitle_ocr_should_yield(state, false).await {
+                    break;
+                }
+                tokio::select! {
+                    _ = state.subtitle_ocr.notify.notified() => {},
+                    _ = tokio::time::sleep(Duration::from_secs(30)) => {},
+                }
+            }
+        }
+        match ocr_subtitle_batch(tesseract, work_dir, batch_number, batch).await {
+            Ok(batch_texts) => texts.extend(batch_texts),
+            Err(error) => return SubtitleOcrOutcome::Failed(error),
+        }
+        let fraction = texts.len() as f64 / images.len().max(1) as f64;
+        state
+            .subtitle_ocr
+            .update("Reading text", SUBTITLE_OCR_EXTRACT_SHARE + fraction * (1.0 - SUBTITLE_OCR_EXTRACT_SHARE), None)
+            .await;
+    }
+
+    // 3. Write one WebVTT file per track.
+    let mut converted = 0;
+    for (stream, events) in placements {
+        let mut cues: Vec<(u64, u64, String)> = Vec::with_capacity(events.len());
+        for (start, end, mut parts) in events {
+            parts.sort_by_key(|(y, x, _)| (*y, *x));
+            let text = parts
+                .iter()
+                .filter_map(|(_, _, image)| image.and_then(|index| texts.get(index)))
+                .map(|text| subtitle_ocr::clean_ocr_text(text))
+                .filter(|text| !text.is_empty())
+                .collect::<Vec<_>>()
+                .join("\n");
+            if text.is_empty() {
+                continue;
+            }
+            // Palette animations split one line into several display sets.
+            if let Some(previous) = cues.last_mut() {
+                if previous.2 == text && start <= previous.1 + 100 {
+                    previous.1 = previous.1.max(end);
+                    continue;
+                }
+            }
+            cues.push((start, end, text));
+        }
+        let vtt = subtitle_ocr::build_vtt(&cues);
+        let target = subtitle_text_path(state, key, stream);
+        let temporary = target.with_extension("vtt.tmp");
+        if let Err(error) = tokio::fs::write(&temporary, vtt).await {
+            return SubtitleOcrOutcome::Failed(format!("Could not save converted subtitles: {error}"));
+        }
+        if let Err(error) = tokio::fs::rename(&temporary, &target).await {
+            return SubtitleOcrOutcome::Failed(format!("Could not save converted subtitles: {error}"));
+        }
+        converted += 1;
+        tracing::info!(stream, cues = cues.len(), images = images.len(), "Saved converted subtitle track");
+    }
+    SubtitleOcrOutcome::Converted(converted)
+}
+
+/// Runs Tesseract once over a batch of images (one page each) and returns the
+/// text per image. Pages are separated by form feeds.
+async fn ocr_subtitle_batch(
+    tesseract: &Path,
+    work_dir: &Path,
+    batch_number: usize,
+    batch: &[(usize, usize, Vec<u8>)],
+) -> Result<Vec<String>, String> {
+    let dir = work_dir.to_path_buf();
+    let images = batch.to_vec();
+    let list = tokio::task::spawn_blocking(move || -> Result<PathBuf, String> {
+        let mut list = String::new();
+        for (index, (width, height, pixels)) in images.into_iter().enumerate() {
+            let path = dir.join(format!("b{batch_number:05}-{index:03}.png"));
+            let image = image::GrayImage::from_raw(width as u32, height as u32, pixels).ok_or("Invalid subtitle bitmap")?;
+            image.save(&path).map_err(|error| format!("Could not write subtitle bitmap: {error}"))?;
+            list.push_str(&path.to_string_lossy());
+            list.push('\n');
+        }
+        let list_path = dir.join(format!("b{batch_number:05}.txt"));
+        std::fs::write(&list_path, list).map_err(|error| format!("Could not write OCR list: {error}"))?;
+        Ok(list_path)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    let run = |target: PathBuf| async move {
+        low_priority_command(tesseract)
+            .arg(&target)
+            .args(["stdout", "-l", "eng", "--psm", "6"])
+            .env("OMP_THREAD_LIMIT", "1")
+            .output()
+            .await
+            .map_err(|error| format!("Could not start Tesseract: {error}"))
+            .and_then(|output| {
+                if output.status.success() {
+                    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+                } else {
+                    Err(format!("Tesseract failed: {}", String::from_utf8_lossy(&output.stderr).trim()))
+                }
+            })
+    };
+    let output = run(list.clone()).await?;
+    let mut pages = output.split('\u{c}').map(|page| page.trim().to_owned()).collect::<Vec<_>>();
+    if pages.last().is_some_and(String::is_empty) && pages.len() == batch.len() + 1 {
+        pages.pop();
+    }
+    if pages.len() != batch.len() {
+        // Fall back to one image per run so text never shifts onto the wrong cue.
+        pages.clear();
+        for index in 0..batch.len() {
+            let text = run(work_dir.join(format!("b{batch_number:05}-{index:03}.png"))).await?;
+            pages.push(text.replace('\u{c}', "").trim().to_owned());
+        }
+    }
+    Ok(pages)
+}
+
+async fn subtitle_text_status(
+    State(state): State<AppState>,
+    Query(query): Query<VideoPathQuery>,
+) -> Result<Json<Value>, StatusCode> {
+    let video = safe_library_path(&state.library_root, &query.video_path)?;
+    let key = subtitle_text_key(&query.video_path, &video).await.ok_or(StatusCode::NOT_FOUND)?;
+    let dir = state.subtitle_text_dir.join(&key);
+    let mut ready = Vec::new();
+    if let Ok(mut entries) = tokio::fs::read_dir(&dir).await {
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if let Some(index) = name.strip_prefix("stream-").and_then(|rest| rest.strip_suffix(".vtt")).and_then(|value| value.parse::<u32>().ok()) {
+                ready.push(index);
+            }
+        }
+    }
+    ready.sort_unstable();
+    let complete = dir.join("complete").is_file();
+    let failed = state.subtitle_ocr.has_failed(&key).await;
+    if !complete && !failed {
+        // Re-queue after a server restart lost the in-memory queue.
+        state.subtitle_ocr.prioritize(&query.video_path).await;
+    }
+    let (progress, stage) = {
+        let queue = state.subtitle_ocr.state.lock().await;
+        queue
+            .current
+            .as_ref()
+            .filter(|current| current.video_path == query.video_path)
+            .map_or((0.0, "Queued"), |current| (current.progress, current.stage))
+    };
+    Ok(Json(serde_json::json!({
+        "ready": ready,
+        "complete": complete,
+        "failed": failed,
+        "progress": progress,
+        "stage": stage,
+    })))
+}
+
+async fn subtitle_ocr_admin_process(state: &AppState, idle: bool) -> Option<AdminProcess> {
+    let queue = state.subtitle_ocr.state.lock().await;
+    if queue.current.is_none() && queue.priority.is_empty() && queue.backlog.is_empty() {
+        return None;
+    }
+    let paused = queue.paused_until.is_some_and(|until| until > unix_now());
+    let waiting = queue.priority.len() + queue.backlog.len();
+    let current = queue.current.as_ref();
+    let status = background_work_status(current.is_some(), paused, true, idle, queue.max_speed || current.is_some_and(|current| current.priority));
+    let detail = format!(
+        "{}{} waiting · {} files converted this session{}",
+        current.map(|current| format!("{} · ", current.stage)).unwrap_or_default(),
+        waiting,
+        queue.converted_files,
+        if paused {
+            " · paused"
+        } else if queue.max_speed {
+            " · not waiting for idle"
+        } else {
+            " · library backlog runs only when idle and nothing is playing"
+        }
+    );
+    Some(AdminProcess {
+        id: "subtitle-text".to_owned(),
+        kind: "Subtitle text conversion".to_owned(),
+        status: status.to_owned(),
+        title: current
+            .map(|current| current.video_path.rsplit('/').next().unwrap_or(&current.video_path).to_owned())
+            .unwrap_or_else(|| "Image subtitles".to_owned()),
+        detail,
+        user_name: None,
+        progress: current.map(|current| current.progress),
+        started_at: current.map_or_else(unix_now, |current| current.started_at),
+        pid: current.and_then(|current| current.pid),
+        eta: None,
+        eta_seconds: None,
+        avg_item_seconds: None,
+        current_item: None,
+        destination_path: None,
+        speed: None,
+        error: None,
+        paused_until: queue.paused_until,
+        transfer: None,
+        actions: if paused {
+            Vec::new()
+        } else if queue.max_speed {
+            vec!["stop".to_owned(), "low".to_owned()]
+        } else {
+            vec!["stop".to_owned(), "max".to_owned()]
+        },
+    })
 }
 
 const TRICKPLAY_IDLE_DELAY: Duration = Duration::from_secs(10 * 60);
@@ -13115,6 +14370,7 @@ fn schedule_trickplay_inventory(
                     }
                 }
             }
+            wait_for_playback_throttle(&state).await;
             let run_lock = state.trickplay_run_lock.lock().await;
             if run == TrickplayRun::Manual || max_speed || trickplay_idle_window(&state).await {
                 break run_lock;
@@ -13133,14 +14389,21 @@ fn schedule_trickplay_inventory(
                 stopped_early = true;
                 break;
             }
-            match generate_trickplay_video(&state, &library, &video).await {
+            let result = loop {
+                wait_for_playback_throttle(&state).await;
+                match generate_trickplay_video(&state, &library, &video).await {
+                    TrickplayVideoResult::Preempted if trickplay_is_enabled(&state, &library).await => continue,
+                    result => break result,
+                }
+            };
+            match result {
                 TrickplayVideoResult::Generated => {
                     generated_videos += 1;
                     completed_videos += 1;
                 }
                 TrickplayVideoResult::AlreadyGenerated => completed_videos += 1,
                 TrickplayVideoResult::Skipped => total_videos = total_videos.saturating_sub(1),
-                TrickplayVideoResult::Failed => failed_videos += 1,
+                TrickplayVideoResult::Failed | TrickplayVideoResult::Preempted => failed_videos += 1,
             }
             let mut active = state.active_trickplay_libraries.lock().await;
             if let Some(trickplay) = active.get_mut(&library) {
@@ -13265,6 +14528,7 @@ fn schedule_thumbnail_library(state: AppState, library: String) {
                 }
             }
 
+            wait_for_playback_throttle(&state).await;
             let success = generate_grid_thumb_for_file(&state, &file).await;
             if success {
                 generated_files += 1;
@@ -13507,7 +14771,15 @@ fn schedule_browser_media_library(state: AppState, library: String) {
                 }
             }
 
-            let success = generate_browser_media_file(&state, &library, &file).await;
+            // A remux reads the whole file, so the playback policy can stop it
+            // mid-file; it is retried once playback ends.
+            let success = loop {
+                wait_for_playback_throttle(&state).await;
+                let success = generate_browser_media_file(&state, &library, &file).await;
+                if success || !playback_diagnostics::signal().pauses_background() {
+                    break success;
+                }
+            };
             if success {
                 generated_files += 1;
                 completed_files += 1;
@@ -13639,8 +14911,19 @@ async fn generate_browser_media_file(state: &AppState, library: &str, input: &Pa
     let _ = tokio::fs::create_dir_all(&state.browser_media_dir).await;
     let _ = tokio::fs::remove_file(&partial).await;
     let _ = tokio::fs::remove_file(&marker).await;
-    let mut child = match hidden_async_command(&state.ffmpeg_path)
+    let playback_limit = if playback_diagnostics::signal().limit().is_some() {
+        background_ffmpeg_limit(input, probe_duration_seconds(state, input).await)
+    } else {
+        None
+    };
+    let mut command = hidden_async_command(&state.ffmpeg_path);
+    #[cfg(windows)]
+    if playback_limit.is_some() {
+        command.as_std_mut().creation_flags(0x0800_0000 | IDLE_PRIORITY_CLASS);
+    }
+    let mut child = match command
         .arg("-y")
+        .args(playback_limit.unwrap_or_default())
         .arg("-i")
         .arg(input)
         .args([
@@ -13676,7 +14959,17 @@ async fn generate_browser_media_file(state: &AppState, library: &str, input: &Pa
             browser_media.ffmpeg_pid = child.id();
         }
     }
-    let status = child.wait().await;
+    let status = loop {
+        tokio::select! {
+            status = child.wait() => break status,
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {
+                if playback_diagnostics::signal().pauses_background() {
+                    tracing::info!(video_path = %video_path, "Stopping browser audio remux for playback");
+                    let _ = child.start_kill();
+                }
+            }
+        }
+    };
     {
         let mut active = state.active_browser_media_libraries.lock().await;
         if let Some(browser_media) = active.get_mut(library) {
@@ -14188,17 +15481,54 @@ fn prune_finished_transcodes(active: &mut BTreeMap<String, ActiveTranscode>) {
 
 async fn trickplay_idle_window(state: &AppState) -> bool {
     reap_finished_transcodes(state).await;
-    if !state.active_transcodes.lock().await.is_empty()
-        || !state.active_downloads.lock().await.is_empty()
-    {
+    if !state.active_downloads.lock().await.is_empty() {
         return false;
     }
-    let mut playback = state.active_playback.lock().await;
-    playback.retain(|_, playback| playback.started_at.elapsed() < TRICKPLAY_PLAYBACK_GRACE);
-    if !playback.is_empty() {
+    // The administrator's playback policy decides whether playback blocks
+    // background work ("pause") or lets it run throttled or unchanged.
+    if playback_in_progress(state).await && playback_diagnostics::signal().pauses_background() {
         return false;
     }
     user_idle_for(TRICKPLAY_IDLE_DELAY)
+}
+
+/// Shared "someone is playing" signal for background work. Segment and media
+/// range traffic and player heartbeats mark it; live FFmpeg playback work and
+/// recent play/resume events count too. Background jobs (trickplay, thumbnails,
+/// browser media, subtitle OCR, library indexing) consult
+/// `playback_diagnostics::signal()` through this and `wait_for_playback_throttle`.
+async fn playback_in_progress(state: &AppState) -> bool {
+    let transcoding = !state.active_transcodes.lock().await.is_empty();
+    let reported = {
+        let mut playback = state.active_playback.lock().await;
+        playback.retain(|_, playback| playback.started_at.elapsed() < TRICKPLAY_PLAYBACK_GRACE);
+        !playback.is_empty()
+    };
+    if transcoding || reported {
+        playback_diagnostics::signal().mark();
+    }
+    playback_diagnostics::signal().active()
+}
+
+/// Waits while the playback policy pauses background work. Heavy jobs call
+/// this between files; it returns at once when nothing is playing.
+async fn wait_for_playback_throttle(state: &AppState) {
+    while playback_in_progress(state).await && playback_diagnostics::signal().pauses_background() {
+        playback_diagnostics::signal().wait_until_background_allowed().await;
+    }
+}
+
+/// FFmpeg arguments and Windows priority for background media work while
+/// playback is active in "limit" mode. `None` when no limit applies.
+fn background_ffmpeg_limit(input: &Path, duration: Option<f64>) -> Option<Vec<String>> {
+    let limit = playback_diagnostics::signal().limit()?;
+    let mut args = vec!["-threads".to_owned(), "1".to_owned()];
+    let size = std::fs::metadata(input).map(|meta| meta.len()).unwrap_or(0);
+    if let Some(rate) = duration.and_then(|duration| limit.ffmpeg_readrate(size, duration)) {
+        args.push("-readrate".to_owned());
+        args.push(format!("{rate:.2}"));
+    }
+    Some(args)
 }
 
 fn user_idle_for(minimum: Duration) -> bool {
@@ -14343,6 +15673,8 @@ enum TrickplayVideoResult {
     Generated,
     Skipped,
     Failed,
+    /// Stopped because playback started under the "pause" policy; retried.
+    Preempted,
 }
 
 fn preview_color_repair(codec: &str, color_space: &str) -> Option<&'static str> {
@@ -14468,7 +15800,8 @@ async fn generate_trickplay_video(
         return TrickplayVideoResult::Failed;
     }
     let pattern = output_dir.join("%08d.jpg");
-    let max_speed = trickplay_max_speed(state, library).await;
+    let playback_limit = background_ffmpeg_limit(&input, duration);
+    let max_speed = trickplay_max_speed(state, library).await && playback_limit.is_none();
     let video = probe_json.as_ref().and_then(|probe| probe["streams"].as_array()).and_then(|streams| streams.first());
     let color_repair = video.and_then(|video| preview_color_repair(video["codec_name"].as_str().unwrap_or(""), video["color_space"].as_str().unwrap_or("")));
     let mut command = hidden_async_command(&state.ffmpeg_path);
@@ -14482,6 +15815,10 @@ async fn generate_trickplay_video(
             "-filter_threads",
             if max_speed { "0" } else { "1" },
         ]);
+    if let Some(limit) = &playback_limit {
+        command.args(limit);
+        tracing::info!(library, video_path, limit = ?limit, "Limiting timeline-preview generation during playback");
+    }
     if let Some(repair) = color_repair {
         command.args(["-bsf:v", repair]);
         tracing::info!(library, video_path, repair, "Correcting reserved color metadata for preview decoding");
@@ -14519,7 +15856,21 @@ async fn generate_trickplay_video(
             trickplay.current_expected_frames = duration.map(trickplay_expected_frames);
         }
     }
-    let status = child.wait().await;
+    // Under the "pause" policy, playback that starts mid-video stops this
+    // FFmpeg run; the worker waits and regenerates the video afterwards.
+    let mut preempted = false;
+    let status = loop {
+        tokio::select! {
+            status = child.wait() => break status,
+            _ = tokio::time::sleep(Duration::from_secs(3)) => {
+                if playback_diagnostics::signal().pauses_background() {
+                    tracing::info!(library = %library, video_path = %video_path, pid = ?pid, "Stopping timeline-preview generation for playback");
+                    let _ = child.start_kill();
+                    preempted = true;
+                }
+            }
+        }
+    };
     let stderr = match stderr_reader {
         Some(reader) => reader.await.unwrap_or_else(|error| format!("stderr reader failed: {error}")),
         None => String::new(),
@@ -14532,6 +15883,9 @@ async fn generate_trickplay_video(
             trickplay.current_video_started_at = None;
             trickplay.current_expected_frames = None;
         }
+    }
+    if preempted {
+        return TrickplayVideoResult::Preempted;
     }
     let succeeded = status.as_ref().is_ok_and(|value| value.success());
     let frames = trickplay_frames_on_disk(&output_dir);
@@ -14667,8 +16021,8 @@ async fn transcode(
     let received = Instant::now();
     let input = safe_library_path(&state.library_root, &query.video_path)?;
     let start = query.start.unwrap_or(0.0).max(0.0).floor() as u64;
-    let buffer_size_mb = query.buffer_size_mb.unwrap_or(500);
-    if !matches!(buffer_size_mb, 100 | 250 | 500) {
+    let buffer_gb = query.buffer_gb.unwrap_or_else(default_playback_buffer_gb);
+    if !valid_playback_buffer_gb(buffer_gb) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let session = query
@@ -14683,7 +16037,7 @@ async fn transcode(
         video_path = %query.video_path,
         quality = %query.quality,
         start_seconds = start,
-        buffer_size_mb,
+        buffer_gb,
         preload = query.preload,
         audio_stream = ?query.audio_stream,
         session = %session,
@@ -14713,7 +16067,7 @@ async fn transcode(
     }
     let subtitle_stream = if let Some(stream) = query.subtitle_stream {
         let embedded = embedded_subtitle_streams(&state, &input).await;
-        if !embedded.iter().any(|track| track.index == stream && track.burn_in) {
+        if !embedded.iter().any(|track| track.index == stream && track.image) {
             return Err(StatusCode::BAD_REQUEST);
         }
         Some(stream)
@@ -14791,15 +16145,6 @@ async fn transcode(
         keyframe_probe_ms = probe_started.elapsed().as_millis() as u64,
         "Chose HLS video mode"
     );
-    if should_skip_copy_video_preload(query.preload, copy_seek.is_some()) {
-        tracing::info!(
-            reason = "playback_next_preload_skipped_copy_video",
-            attempt_id = ?query.attempt_id,
-            video_path = %query.video_path,
-            "Skipped truncated preload for stream-copied HLS"
-        );
-        return Err(StatusCode::NO_CONTENT);
-    }
     let copy_video = copy_seek.is_some();
     let (key, url) = transcode_key_and_url(&query.video_path, height, start, audio_stream, subtitle_stream, copy_video);
     ensure_transcode(
@@ -14825,8 +16170,13 @@ async fn transcode(
     }))
 }
 
-fn should_skip_copy_video_preload(preload: bool, copy_video: bool) -> bool {
-    preload && copy_video
+/// A stream-copied preload is never truncated: cutting a copy at an arbitrary
+/// time ends mid-GOP, and appending the rest later splices a keyframe-less
+/// start onto it. Copy preloads instead run the normal copy remux (which cuts
+/// only on keyframes) and the real start joins that same job, so only
+/// re-encoded preloads are time-bounded and appended to.
+fn is_bounded_preload(preload: bool, copy_video: bool) -> bool {
+    preload && !copy_video
 }
 
 fn copy_video_seek_probe_args(
@@ -14986,7 +16336,7 @@ async fn auto_transcode_variant(
     }
     let subtitle_stream = if let Some(stream) = query.subtitle_stream {
         let embedded = embedded_subtitle_streams(&state, &input).await;
-        if !embedded.iter().any(|track| track.index == stream && track.burn_in) {
+        if !embedded.iter().any(|track| track.index == stream && track.image) {
             return Err(StatusCode::BAD_REQUEST);
         }
         Some(stream)
@@ -14995,6 +16345,9 @@ async fn auto_transcode_variant(
     };
     let (key, url) =
         transcode_key_and_url(&query.video_path, query.height, query.start, audio_stream, subtitle_stream, false);
+    // Auto plays one rendition at a time: switching height retires the
+    // session's previous variant instead of encoding every level in parallel.
+    release_session_transcodes(&state, &query.session, Some(&key), "auto_variant_switched").await;
     ensure_transcode(
         &state,
         &input,
@@ -15018,6 +16371,18 @@ async fn cancel_transcode(
     State(state): State<AppState>,
     Query(query): Query<CancelTranscodeQuery>,
 ) -> StatusCode {
+    release_session_transcodes(&state, &query.session, None, "last_viewer_left").await;
+    StatusCode::NO_CONTENT
+}
+
+/// Detach `session` from every transcode except `keep_key` and stop the jobs
+/// it leaves without viewers.
+async fn release_session_transcodes(
+    state: &AppState,
+    session: &str,
+    keep_key: Option<&str>,
+    reason: &'static str,
+) {
     // Serialize cancellation with startup directory ownership. A following
     // session can then join the same child instead of observing a transient
     // marker with no registered process.
@@ -15027,8 +16392,14 @@ async fn cancel_transcode(
         let mut active = state.active_transcodes.lock().await;
         let keys = active
             .iter_mut()
+            .filter(|(key, _)| keep_key != Some(key.as_str()))
             .filter_map(|(key, transcode)| {
-                transcode.sessions.remove(&query.session);
+                let removed = transcode.sessions.remove(session);
+                // A variant switch only touches this session's own jobs; a
+                // full cancel keeps its old sweep of viewerless jobs.
+                if keep_key.is_some() && !removed {
+                    return None;
+                }
                 transcode.sessions.is_empty().then(|| key.clone())
             })
             .collect::<Vec<_>>();
@@ -15071,10 +16442,9 @@ async fn cancel_transcode(
             if !removed {
                 let _ = tokio::fs::remove_file(transcode.directory.join("started")).await;
             }
-            tracing::info!(transcode_key = %key, session = %query.session, pid = ?transcode.child.id(), video_path = %transcode.video_path, initiated_by = ?transcode.initiated_by, reason = "last_viewer_left", "Stopped unused FFmpeg transcode");
+            tracing::info!(transcode_key = %key, session = %session, pid = ?transcode.child.id(), video_path = %transcode.video_path, initiated_by = ?transcode.initiated_by, reason, "Stopped unused FFmpeg transcode");
         }
     }
-    StatusCode::NO_CONTENT
 }
 
 async fn stop_transcodes_for_path(state: &AppState, path: &str) {
@@ -15329,7 +16699,7 @@ fn build_hls_ffmpeg_args(
     }
     args.push(std::ffi::OsString::from("-i"));
     args.push(input.as_os_str().to_owned());
-    if preload {
+    if is_bounded_preload(preload, copy_video) {
         // Cache about ten seconds, then exit. Never encode an unseen episode.
         push_args(&mut args, &["-t", "12"]);
     }
@@ -15570,7 +16940,8 @@ async fn ensure_transcode(
             .filter(|output| output.status.success())
             .is_some_and(|output| video_codec_is_remux_safe(String::from_utf8_lossy(&output.stdout).trim()))
     } else { false };
-    if preload {
+    let bounded_preload = is_bounded_preload(preload, copy_video);
+    if bounded_preload {
         tokio::fs::write(&preloaded_marker, b"").await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     }
     let mut command = hidden_async_command(&state.ffmpeg_path);
@@ -15617,7 +16988,7 @@ async fn ensure_transcode(
     state.active_transcodes.lock().await.insert(
         key.to_owned(),
         ActiveTranscode {
-            preload,
+            preload: bounded_preload,
             child,
             directory: directory.clone(),
             sessions: BTreeSet::from([session.to_owned()]),
@@ -15632,7 +17003,7 @@ async fn ensure_transcode(
         },
     );
     drop(start_guard);
-    if preload {
+    if bounded_preload {
         for _ in 0..600 {
             if playlist_is_complete(&playlist).await {
                 tracing::info!(reason = "playback_next_preloaded", transcode_key = %key, "Next episode prefix ready");
@@ -15645,6 +17016,9 @@ async fn ensure_transcode(
         }
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
+    // A copy preload keeps remuxing in the background; hand back once there is
+    // a few segments' worth to cache. The real start joins the same job.
+    let startup_segments = if preload { HLS_STARTUP_SEGMENTS } else { startup_segments };
     wait_for_playlist(state, key, &playlist, attempt_id, startup_segments).await
 }
 
@@ -15674,7 +17048,19 @@ async fn wait_for_playlist(
         }
         let exited = {
             let mut active = state.active_transcodes.lock().await;
-            if !active.contains_key(key) { return Err(StatusCode::SERVICE_UNAVAILABLE); }
+            if !active.contains_key(key) {
+                // A newer seek or quality request cancelled this job. 410 tells
+                // the player the request was superseded, not that playback failed.
+                tracing::info!(
+                    target: "tms_server::playback",
+                    reason = "playback_hls_superseded",
+                    transcode_key = %key,
+                    attempt_id = ?attempt_id,
+                    wait_ms = started.elapsed().as_millis() as u64,
+                    "HLS request superseded before its playlist was ready"
+                );
+                return Err(StatusCode::GONE);
+            }
             active
                 .get_mut(key)
                 .and_then(|transcode| transcode.child.try_wait().ok().flatten())
@@ -15806,6 +17192,38 @@ async fn playlist_is_complete(playlist: &Path) -> bool {
         .await
         .is_ok_and(|contents| contents.contains("#EXT-X-ENDLIST"))
         && playlist_is_playable(playlist).await
+}
+
+/// Seconds after the last playback heartbeat that a viewer still counts as
+/// watching. Restart scripts defer swapping the server while this is active.
+const PLAYBACK_ACTIVE_WINDOW_SECONDS: u64 = 60;
+
+fn recent_playback_count(reported_at: impl Iterator<Item = u64>, now: u64) -> usize {
+    reported_at
+        .filter(|reported| now.saturating_sub(*reported) <= PLAYBACK_ACTIVE_WINDOW_SECONDS)
+        .count()
+}
+
+/// Counts only, no user or media details, so local scripts can poll it
+/// without credentials.
+async fn playback_active(State(state): State<AppState>) -> Json<Value> {
+    let transcodes = state
+        .active_transcodes
+        .lock()
+        .await
+        .values()
+        .filter(|job| !job.preload && !job.sessions.is_empty())
+        .count();
+    let viewers = recent_playback_count(
+        state.active_playback.lock().await.values().map(|playback| playback.reported_at),
+        unix_now(),
+    );
+    Json(serde_json::json!({
+        "active": transcodes > 0 || viewers > 0,
+        "transcodes": transcodes,
+        "viewers": viewers,
+        "windowSeconds": PLAYBACK_ACTIVE_WINDOW_SECONDS,
+    }))
 }
 
 async fn health(State(state): State<AppState>) -> Json<HealthResponse> {
@@ -19892,6 +21310,14 @@ fn unique_destination_path(destination: &Path) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn playback_counts_as_active_only_within_the_heartbeat_window() {
+        let now = 10_000;
+        let reports = [now, now - 30, now - PLAYBACK_ACTIVE_WINDOW_SECONDS, now - 61, now - 3_600];
+        assert_eq!(recent_playback_count(reports.into_iter(), now), 3);
+        assert_eq!(recent_playback_count(std::iter::empty(), now), 0);
+    }
+
     fn visibility_fixture() -> (StoredUser, StoredUser, BTreeMap<String, LibraryConfig>) {
         let viewer: StoredUser = serde_json::from_value(serde_json::json!({
             "id": 7, "name": "Viewer", "created_at": 0, "password_hash": null, "is_admin": false
@@ -20013,6 +21439,37 @@ mod tests {
         assert!(!can_view_library_path(&viewer, &libraries, "root-file.mp4"));
         assert!(!can_view_library_path(&viewer, &libraries, ""));
         assert!(can_view_library_path(&admin, &libraries, "Private/Show/episode.mkv"));
+    }
+
+    #[test]
+    fn remote_subtitles_timed_for_another_frame_rate_are_fitted_to_the_local_file() {
+        // Cues timed for a 24 fps release, shown over the 23.976 fps file.
+        let cues = (0..1500).map(|i| 30.0 + i as f64 * 4.7 + (i % 7) as f64 * 0.31).collect::<Vec<_>>();
+        let reference = cues
+            .iter()
+            .filter(|&&cue| (800.0..1100.0).contains(&cue) || (3000.0..3300.0).contains(&cue) || (5500.0..5800.0).contains(&cue))
+            .map(|cue| cue * 1001.0 / 1000.0 + 0.5)
+            .collect::<Vec<_>>();
+        let (scale, offset) = fit_subtitle_timing(&cues, &reference).expect("fit");
+        assert!((scale - 1001.0 / 1000.0).abs() < 1e-9);
+        assert!((offset - 0.5).abs() < 0.05, "offset {offset}");
+        assert_eq!(fit_subtitle_timing(&reference, &reference), None);
+
+        let vtt = "WEBVTT
+
+1
+00:10:00.000 --> 00:10:02.500 line:90%
+Hello
+";
+        assert_eq!(
+            retime_vtt(vtt, 1001.0 / 1000.0, 0.5),
+            "WEBVTT
+
+1
+00:10:01.100 --> 00:10:03.603 line:90%
+Hello"
+        );
+        assert_eq!(vtt_cue_starts(vtt), [600.0]);
     }
 
     #[test]
@@ -21032,7 +22489,7 @@ mod tests {
             captions_enabled: false,
             intro_seconds: 90,
             ending_seconds: 120,
-            buffer_size_mb: 500,
+            buffer_gb: 5,
             image_seconds: 5,
             load_all_items: false,
             caption_preferences: CaptionPreferences::default(),
@@ -21044,7 +22501,7 @@ mod tests {
             captions_enabled: false,
             intro_seconds: 601,
             ending_seconds: 0,
-            buffer_size_mb: 500,
+            buffer_gb: 5,
             image_seconds: 5,
             load_all_items: false,
             caption_preferences: CaptionPreferences::default(),
@@ -21056,7 +22513,7 @@ mod tests {
             captions_enabled: false,
             intro_seconds: 0,
             ending_seconds: 0,
-            buffer_size_mb: 501,
+            buffer_gb: 3,
             image_seconds: 5,
             load_all_items: false,
             caption_preferences: CaptionPreferences::default(),
@@ -21068,11 +22525,16 @@ mod tests {
             captions_enabled: false,
             intro_seconds: 0,
             ending_seconds: 0,
-            buffer_size_mb: 500,
+            buffer_gb: 5,
             image_seconds: 0,
             load_all_items: false,
             caption_preferences: CaptionPreferences::default(),
         }));
+        assert!(valid_playback_buffer_gb(0) && valid_playback_buffer_gb(10));
+        assert!(!valid_playback_buffer_gb(500));
+        // Saved state from before the GB setting keeps loading, at the browser maximum.
+        let legacy: PlaybackPreferences = serde_json::from_str(r#"{"buffer_size_mb":500}"#).unwrap();
+        assert_eq!(legacy.buffer_gb, 0);
     }
 
     fn skip_provider(name: &str, kind: &str, start: f64, end: f64) -> SkipProviderEvidence {
@@ -21760,6 +23222,9 @@ fn spawn_background_indexer(state: AppState) {
     tokio::spawn(async move {
         tokio::time::sleep(Duration::from_secs(120)).await;
         loop {
+            // The periodic re-walk is only a freshness refresh; skip it while
+            // media plays under the "pause" policy so disk reads go to playback.
+            wait_for_playback_throttle(&state).await;
             let start = Instant::now();
             let libraries = read_libraries(&state).await;
             let generation = state

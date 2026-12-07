@@ -10,6 +10,7 @@ param(
 $ErrorActionPreference = 'Continue'
 . (Join-Path $PSScriptRoot 'tms-hidden.ps1')
 . (Join-Path $PSScriptRoot 'tms-ports.ps1')
+. (Join-Path $PSScriptRoot 'tms-playback-active.ps1')
 Hide-TmsConsoleWindow
 $ProjectRoot = (Resolve-Path -LiteralPath $ProjectRoot).Path
 $publisher = Join-Path $ProjectRoot 'scripts\publish-production-frontend.ps1'
@@ -74,6 +75,7 @@ foreach ($watchPath in $watchPaths) {
     Register-ObjectEvent -InputObject $watcher -EventName Renamed -MessageData $messageData -Action $handler | Out-Null
 }
 
+$restartDeferral = @{ DeferredSince = $null; LastLog = $null }
 try {
     Write-FrontendWatcherLog 'Production frontend watcher started.'
     . (Join-Path $PSScriptRoot 'frontend-source-stamp.ps1')
@@ -130,6 +132,23 @@ try {
         }
         $releaseRoot = ([string]$releaseRoot | Select-Object -Last 1).Trim()
 
+        # The frontend proxies /api and /transcodes, so restarting it cuts off
+        # active streams. Hold the staged release until playback is idle.
+        # A newer source change replaces the staged build.
+        $supersededDuringDeferral = $false
+        while ((Test-TmsPortListening -Port $Port) -and
+            !(Test-TmsRestartAllowed -State $restartDeferral -Name 'frontend' -Log ${function:Write-FrontendWatcherLog})) {
+            if ($changed.WaitOne(15000)) {
+                $changed.Set() | Out-Null
+                $supersededDuringDeferral = $true
+                break
+            }
+        }
+        if ($supersededDuringDeferral) {
+            Write-FrontendWatcherLog 'Newer source change during deferral; rebuilding before restart.'
+            continue
+        }
+
         # Stop only the process that owns the public frontend port. Do not use
         # the broader TMS process-tree helper here: this watcher may share a
         # launcher ancestor with the server it is replacing.
@@ -161,6 +180,7 @@ try {
                 throw "Frontend activation failed: expected $expectedRelease on port $Port, received '$liveReleaseId'."
             }
             Write-FrontendWatcherLog "Production frontend restarted and verified: $expectedRelease."
+            Reset-TmsRestartDeferral -State $restartDeferral
         } catch {
             Write-FrontendWatcherLog "Production frontend watcher error: $($_.Exception.Message)"
         } finally {

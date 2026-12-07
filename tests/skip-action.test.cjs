@@ -58,3 +58,58 @@ test('series identity works before metadata loads and does not match other shows
   assert.equal(endingSkipAdvancesEpisode({ imdbId: 'tt3198698', folder: 'TV/[Judas] Hunter x Hunter (2011) (Complete Series + Movies) [BD 1080p]/[Judas] Hunter x Hunter (2011) - Episodes 001-148' }, 'credits'), true);
   assert.equal(endingSkipAdvancesEpisode({ folder: 'TV/Hunter x Hunter (1999)' }, 'credits'), false);
 });
+
+// Run the real seek and completion handlers with an offset HLS timeline.
+// No media ended event is emitted: the skip itself must advance the queue.
+function seekEpisode(target, overrides = {}) {
+  const calls = [];
+  const media = { currentTime: 100, duration: 200, pause: () => calls.push(['pause']) };
+  const context = {
+    videoRef: { current: media }, backgroundAudioRef: { current: null },
+    sourceDurationRef: { current: 1400 }, streamOffsetRef: { current: 1200 },
+    duration: 1399, quality: '720', roomSyncActive: false, effectiveLoop: false,
+    effectivePreferences: { auto_next_enabled: true }, nextQueueItem: { name: 'Episode 2' },
+    setMediaSessionSyncId: () => {},
+    setCurrentTime: (time) => calls.push(['time', time]),
+    updateLoadingTarget: (time) => calls.push(['loading', time]),
+    saveProgress: (_, completed) => calls.push(['saved', completed]),
+    reportPlayback: (event) => calls.push(['activity', event]),
+    goToQueueItem: (item, completed) => calls.push(['next', item?.name, completed]),
+    changeQuality: (...args) => calls.push(['transcode', ...args]),
+    hlsRef: { current: { startLoad: (time) => calls.push(['load', time]) } },
+    timeIsBuffered: () => true,
+    ...overrides,
+  };
+  const seek = page.slice(page.indexOf('  const seekTo ='), page.indexOf('  const updateBufferedRanges ='));
+  const complete = page.slice(page.indexOf('  const completePlayback ='), page.indexOf('  const handlePlaybackEnded ='));
+  vm.runInNewContext(ts.transpileModule(seek + complete + `\nseekTo(${target});`, {}).outputText, context);
+  return { calls, media };
+}
+
+test('seeking to or past the episode end completes and advances without requesting an end-of-file stream', () => {
+  for (const target of [1400, 1410]) {
+    assert.deepEqual(seekEpisode(target).calls, [
+      ['pause'], ['loading', null], ['time', 1400],
+      ['saved', true], ['activity', 'completed'], ['next', 'Episode 2', true],
+    ]);
+  }
+});
+
+test('an end skip also completes background audio and respects disabled auto-next', () => {
+  let paused = false;
+  const audio = { pause: () => { paused = true; } };
+  const { calls } = seekEpisode(1400, {
+    backgroundAudioRef: { current: audio }, effectivePreferences: { auto_next_enabled: false },
+  });
+  assert.equal(paused, true);
+  assert.deepEqual(calls, [['loading', null], ['time', 1400], ['saved', true], ['activity', 'completed']]);
+});
+
+test('ordinary skips retain the offset timeline and looping returns to the beginning', () => {
+  const ordinary = seekEpisode(1350);
+  assert.equal(ordinary.media.currentTime, 150);
+  assert.deepEqual(ordinary.calls, [['loading', null], ['load', 150], ['time', 1350]]);
+  assert.deepEqual(seekEpisode(1400, { effectiveLoop: true }).calls, [
+    ['loading', 0], ['transcode', '720', 0, true], ['time', 0],
+  ]);
+});

@@ -21,6 +21,9 @@ export const DEFAULT_CAPTION_PREFERENCES: CaptionPreferences = {
   position_y: 94.269875,
 };
 
+export const PLAYBACK_BUFFER_OPTIONS = [0, 1, 2, 5, 10] as const;
+export type PlaybackBuffer = typeof PLAYBACK_BUFFER_OPTIONS[number];
+
 export type PlaybackPreferences = {
   auto_skip_enabled: boolean;
   /** Per-title overrides. The account-wide setting remains the fallback for older saves. */
@@ -29,7 +32,7 @@ export type PlaybackPreferences = {
   captions_enabled: boolean;
   intro_seconds: number;
   ending_seconds: number;
-  buffer_size_mb: 100 | 250 | 500;
+  buffer_gb: PlaybackBuffer;
   image_seconds: number;
   load_all_items?: boolean;
   caption_preferences: CaptionPreferences;
@@ -42,7 +45,7 @@ export const DEFAULT_PLAYBACK_PREFERENCES: PlaybackPreferences = {
   captions_enabled: false,
   intro_seconds: 0,
   ending_seconds: 0,
-  buffer_size_mb: 500,
+  buffer_gb: 0,
   image_seconds: 5,
   load_all_items: false,
   caption_preferences: DEFAULT_CAPTION_PREFERENCES,
@@ -66,7 +69,7 @@ export const normalizeImageSeconds = (value?: number) => {
 export const playbackPreferencesFromState = (preferences?: Partial<PlaybackPreferences>): PlaybackPreferences => ({
   ...DEFAULT_PLAYBACK_PREFERENCES,
   ...preferences,
-  buffer_size_mb: preferences?.buffer_size_mb === 100 || preferences?.buffer_size_mb === 250 || preferences?.buffer_size_mb === 500 ? preferences.buffer_size_mb : 500,
+  buffer_gb: preferences?.buffer_gb !== undefined && PLAYBACK_BUFFER_OPTIONS.includes(preferences.buffer_gb) ? preferences.buffer_gb : 0,
   image_seconds: normalizeImageSeconds(preferences?.image_seconds),
   load_all_items: preferences?.load_all_items ?? false,
   auto_skip_by_show: Object.fromEntries(

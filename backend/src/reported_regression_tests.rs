@@ -112,10 +112,21 @@ fn copy_video_transcode_args_use_noaccurate_seek_and_clean_hls_flags() {
 
 #[test]
 fn copy_video_preload_is_never_truncated_or_spliced() {
-    assert!(!should_skip_copy_video_preload(false, false));
-    assert!(!should_skip_copy_video_preload(false, true));
-    assert!(!should_skip_copy_video_preload(true, false));
-    assert!(should_skip_copy_video_preload(true, true));
+    assert!(!is_bounded_preload(false, false));
+    assert!(!is_bounded_preload(false, true));
+    assert!(is_bounded_preload(true, false));
+    assert!(!is_bounded_preload(true, true));
+
+    // A copy preload runs the normal untruncated remux and is never appended to.
+    let to_strings = |args: Vec<std::ffi::OsString>| -> Vec<String> {
+        args.into_iter().map(|s| s.to_string_lossy().into_owned()).collect()
+    };
+    let copy_preload = to_strings(build_hls_ffmpeg_args(
+        Path::new("Shows/Sample/Episode 01.mkv"), 1080, 0, 0.0, Some(2), None, true, true, false,
+        Path::new("transcodes/sample/segment_%05d.ts"), Path::new("transcodes/sample/stream.m3u8"),
+    ));
+    assert!(!copy_preload.iter().any(|a| a == "-t"));
+    assert!(flag_pair_index(&copy_preload, "-c:v", "copy").is_some());
 
     assert_eq!(resolve_preloaded_hls_action(true, false, true, true), PreloadedHlsAction::ReplaceClean);
     assert_eq!(resolve_preloaded_hls_action(true, true, true, true), PreloadedHlsAction::ReplaceClean);
@@ -126,15 +137,26 @@ fn copy_video_preload_is_never_truncated_or_spliced() {
 
 #[test]
 fn copy_video_seek_and_hls_segments_keep_audio_and_video_aligned_in_mkv_and_mp4() {
+    let jellyfin = Path::new(r"C:\Program Files\Jellyfin\Server");
     let ffmpeg = env::var_os("TMS_FFMPEG")
+        .or_else(|| env::var_os("FRAMEBOX_FFMPEG"))
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(r"C:\Program Files\Jellyfin\Server\ffmpeg.exe"));
-    if !ffmpeg.is_file() {
-        return;
-    }
-    let ffprobe = ffmpeg.with_file_name(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" });
-    if !ffprobe.is_file() {
-        return;
+        .or_else(|| Some(jellyfin.join("ffmpeg.exe")).filter(|path| path.is_file()))
+        .unwrap_or_else(|| PathBuf::from("ffmpeg"));
+    let ffprobe = env::var_os("TMS_FFPROBE")
+        .or_else(|| env::var_os("FRAMEBOX_FFPROBE"))
+        .map(PathBuf::from)
+        .or_else(|| {
+            let sibling = ffmpeg.with_file_name(if cfg!(windows) { "ffprobe.exe" } else { "ffprobe" });
+            sibling.is_file().then_some(sibling)
+        })
+        .unwrap_or_else(|| PathBuf::from("ffprobe"));
+    for (binary, variable) in [(&ffmpeg, "TMS_FFMPEG"), (&ffprobe, "TMS_FFPROBE")] {
+        assert!(
+            hidden_sync_command(binary).arg("-version").output().is_ok_and(|output| output.status.success()),
+            "{} is required for the copy-video HLS regression test. Install it or set {variable}.",
+            binary.display()
+        );
     }
     struct TempDirGuard(PathBuf);
     impl Drop for TempDirGuard {

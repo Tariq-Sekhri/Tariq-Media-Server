@@ -1,6 +1,13 @@
 use super::*;
 
 const ACTIVE_DOWNLOAD_BYTES_PER_SECOND: u64 = 5 * 1024 * 1024;
+const PLAYBACK_DOWNLOAD_BYTES_PER_SECOND: u64 = 1024 * 1024;
+
+fn playback_download_budget() -> Option<u64> {
+    crate::playback_diagnostics::signal()
+        .affects_background()
+        .then_some(PLAYBACK_DOWNLOAD_BYTES_PER_SECOND)
+}
 
 // Query interactive sessions even when the backend runs as SYSTEM.
 // Unknown lock state uses the cap until Windows confirms the screen is locked.
@@ -63,7 +70,7 @@ fn torrent_limit(in_use: bool, count: usize) -> u64 {
 }
 
 pub(super) fn initial_limit(speed_cap_enabled: bool) -> u64 {
-    torrent_limit(speed_cap_enabled && system_in_use(), 1)
+    playback_download_budget().unwrap_or_else(|| torrent_limit(speed_cap_enabled && system_in_use(), 1))
 }
 
 // Uncapped admin jobs do not take a share of the capped downloads' budget.
@@ -73,6 +80,7 @@ fn limit_changes(
     jobs: &MagnetJobs,
     users: &[StoredUser],
     in_use: bool,
+    playback_budget: Option<u64>,
 ) -> BTreeMap<u64, Vec<String>> {
     let active: Vec<_> = torrents
         .iter()
@@ -94,9 +102,16 @@ fn limit_changes(
         .iter()
         .filter(|(torrent, capped)| *capped && !qbittorrent_torrent_is_stopped(torrent))
         .count();
+    let downloading_count = active
+        .iter()
+        .filter(|(torrent, _)| !qbittorrent_torrent_is_stopped(torrent))
+        .count();
     let mut changes = BTreeMap::<u64, Vec<String>>::new();
     for (torrent, capped) in active {
-        let limit = torrent_limit(in_use && capped, capped_count);
+        let limit = playback_budget.map_or_else(
+            || torrent_limit(in_use && capped, capped_count),
+            |budget| (budget / downloading_count.max(1) as u64).max(1),
+        );
         if torrent.dl_limit.max(0) as u64 != limit {
             changes.entry(limit).or_default().push(torrent.hash.clone());
         }
@@ -112,7 +127,7 @@ pub(super) async fn apply_limits(
 ) -> Result<(), String> {
     let jobs = read_magnet_jobs(&state.magnet_jobs_path).await;
     let users = read_users(&state.users_path).await;
-    for (limit, hashes) in limit_changes(torrents, tracked, &jobs, &users, system_in_use()) {
+    for (limit, hashes) in limit_changes(torrents, tracked, &jobs, &users, system_in_use(), playback_download_budget()) {
         let count = hashes.len();
         let mut request = state
             .qbittorrent_http
@@ -207,27 +222,27 @@ mod tests {
                 job("member-b", 2, None),
             ],
         };
-        let changes = limit_changes(&torrents, &tracked, &jobs, &users, true);
+        let changes = limit_changes(&torrents, &tracked, &jobs, &users, true, None);
         assert_eq!(changes[&0], vec!["admin"]);
         assert_eq!(
             changes[&(ACTIVE_DOWNLOAD_BYTES_PER_SECOND / 2)],
             vec!["member-a", "member-b"]
         );
         jobs.jobs[0].speed_cap_enabled = Some(true);
-        let changes = limit_changes(&torrents, &tracked, &jobs, &users, true);
+        let changes = limit_changes(&torrents, &tracked, &jobs, &users, true, None);
         assert_eq!(
             changes[&(ACTIVE_DOWNLOAD_BYTES_PER_SECOND / 3)],
             vec!["admin", "member-a", "member-b"]
         );
         jobs.jobs[0].speed_cap_enabled = Some(false);
         assert_eq!(
-            limit_changes(&torrents, &tracked, &jobs, &users, true)[&0],
+            limit_changes(&torrents, &tracked, &jobs, &users, true, None)[&0],
             vec!["admin"]
         );
         // A full admin can queue on behalf of a member without changing ownership.
         jobs.jobs[1].speed_cap_enabled = Some(false);
         assert_eq!(
-            limit_changes(&torrents, &tracked, &jobs, &users, true)
+            limit_changes(&torrents, &tracked, &jobs, &users, true, None)
                 [&ACTIVE_DOWNLOAD_BYTES_PER_SECOND],
             vec!["member-b"]
         );
@@ -248,10 +263,10 @@ mod tests {
             .into_iter()
             .map(str::to_owned)
             .collect();
-        let changes = limit_changes(&torrents, &tracked, &MagnetJobs::default(), &[], false);
+        let changes = limit_changes(&torrents, &tracked, &MagnetJobs::default(), &[], false, None);
         assert_eq!(changes, BTreeMap::from([(0, vec!["active".to_owned()])]));
         torrents[0].dl_limit = -1;
-        assert!(limit_changes(&torrents, &tracked, &MagnetJobs::default(), &[], false).is_empty());
+        assert!(limit_changes(&torrents, &tracked, &MagnetJobs::default(), &[], false, None).is_empty());
     }
 
     #[test]
@@ -259,10 +274,15 @@ mod tests {
         let mut torrents = [torrent("active", 0), torrent("paused", 0)];
         torrents[1].state = "stoppedDL".to_owned();
         let tracked = torrents.iter().map(|t| t.hash.clone()).collect();
-        let changes = limit_changes(&torrents, &tracked, &MagnetJobs::default(), &[], true);
+        let changes = limit_changes(&torrents, &tracked, &MagnetJobs::default(), &[], true, None);
         assert_eq!(
             changes[&ACTIVE_DOWNLOAD_BYTES_PER_SECOND],
             vec!["active", "paused"]
         );
+        let during_playback = limit_changes(
+            &torrents, &tracked, &MagnetJobs::default(), &[], false,
+            Some(PLAYBACK_DOWNLOAD_BYTES_PER_SECOND),
+        );
+        assert_eq!(during_playback[&PLAYBACK_DOWNLOAD_BYTES_PER_SECOND], vec!["active", "paused"]);
     }
 }

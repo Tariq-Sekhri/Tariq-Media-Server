@@ -1,7 +1,7 @@
 "use client";
 
 import type { MouseEvent as ReactMouseEvent, ReactNode, RefObject } from "react";
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import ImageDurationControl from "./ImageDurationControl";
 import QueueReadout from "./QueueReadout";
 import { GearIcon, PlayPauseIcon, QueueIcon, SkipIcon, VolumeIcon, playbackClock as clock, volumeSliderStyle } from "./lib/player-ui";
@@ -50,7 +50,6 @@ export type WatchPlayerControlsProps = {
   onUpdateAutoSkip: (enabled: boolean) => void;
   onUpdateAutoNext: (enabled: boolean) => void;
   onUpdateImageSeconds: (seconds: number) => void;
-  onUpdateBufferSize: (size: PlaybackPreferences["buffer_size_mb"]) => void;
   loopEnabled: boolean;
   onToggleLoop: () => void;
   favorite: boolean;
@@ -98,8 +97,6 @@ export type WatchPlayerControlsProps = {
   onTogglePip: () => void;
   onToggleFullscreen: () => void;
   onMiniplayer?: () => void;
-  playbackRate?: number;
-  onSetPlaybackRate?: (rate: number) => void;
   /** The Watch Together control, when this player can join a room. */
   watchTogether?: ReactNode;
 };
@@ -107,7 +104,7 @@ export type WatchPlayerControlsProps = {
 export default function WatchPlayerControls({
   details,
   duration,
-  displayedTime,
+  displayedTime: playbackTime,
   playing,
   playbackError,
   timelineSections,
@@ -135,7 +132,6 @@ export default function WatchPlayerControls({
   onUpdateAutoSkip,
   onUpdateAutoNext,
   onUpdateImageSeconds,
-  onUpdateBufferSize,
   loopEnabled,
   onToggleLoop,
   favorite,
@@ -183,12 +179,28 @@ export default function WatchPlayerControls({
   onTogglePip,
   onToggleFullscreen,
   onMiniplayer,
-  playbackRate = 1,
-  onSetPlaybackRate,
   watchTogether,
 }: WatchPlayerControlsProps) {
   const volumeLabel = volumeLabelFromSlider(muted ? 0 : volume);
   const [volumeAdjusting, setVolumeAdjusting] = useState(false);
+  const seekPointer = useRef<{ id: number; target: number | null } | null>(null);
+  const [seekDraft, setSeekDraft] = useState<number | null>(null);
+  const seekTimer = useRef<number | undefined>(undefined);
+  const displayedTime = seekDraft ?? playbackTime;
+  useEffect(() => () => window.clearTimeout(seekTimer.current), []);
+  const clearSeekDraft = () => {
+    seekPointer.current = null;
+    if (seekTimer.current === undefined) setSeekDraft(null);
+  };
+  const commitSeek = (target: number) => {
+    window.clearTimeout(seekTimer.current);
+    setSeekDraft(target);
+    seekTimer.current = window.setTimeout(() => {
+      seekTimer.current = undefined;
+      setSeekDraft(null);
+      onSeek(target);
+    }, 140);
+  };
   const volumeSliderInteraction = {
     onFocus: () => setVolumeAdjusting(true),
     onBlur: () => setVolumeAdjusting(false),
@@ -216,7 +228,7 @@ export default function WatchPlayerControls({
     <div ref={controlsRef} className="watch-controls">
     <div className="watch-seek-wrap" onPointerMove={onSeekHover} onPointerLeave={onSeekHoverClear}>
       {seekHover && <span className="watch-seek-tooltip" style={{ left: seekHover.left }}>
-        {seekPreviewUrl ? <img src={seekPreviewUrl} alt="" onError={(event) => { event.currentTarget.style.display = "none"; }} /> : <i aria-hidden="true" />}
+        {seekPreviewUrl ? <img key={seekPreviewUrl} src={seekPreviewUrl} alt="" onError={(event) => { event.currentTarget.style.display = "none"; }} /> : <i aria-hidden="true" />}
         <small>{clock(seekHover.time)}</small>
       </span>}
       <div className="watch-seek-visual" aria-hidden="true">
@@ -235,7 +247,31 @@ export default function WatchPlayerControls({
         })}
         {duration > 0 && <b className="watch-seek-thumb" style={{ left: `${Math.max(0, Math.min(100, displayedTime / duration * 100))}%` }} />}
       </div>
-      <input className="watch-seek" disabled={Boolean(playbackError) || !duration} aria-label="Playback position" type="range" min="0" max={duration || 0} step="0.1" value={displayedTime} onChange={(event) => onSeek(Number(event.target.value))} />
+      <input className="watch-seek" disabled={Boolean(playbackError) || !duration} aria-label="Playback position" type="range" min="0" max={duration || 0} step="0.1" value={displayedTime}
+        onPointerDown={(event) => {
+          if (!event.isPrimary || event.button !== 0) return;
+          window.clearTimeout(seekTimer.current);
+          seekTimer.current = undefined;
+          seekPointer.current = { id: event.pointerId, target: null };
+          event.currentTarget.setPointerCapture(event.pointerId);
+        }}
+        onChange={(event) => {
+          const target = event.currentTarget.valueAsNumber;
+          if (seekPointer.current === null) commitSeek(target);
+          else {
+            seekPointer.current.target = target;
+            setSeekDraft(target);
+          }
+        }}
+        onPointerUp={(event) => {
+          const gesture = seekPointer.current;
+          if (gesture?.id !== event.pointerId) return;
+          clearSeekDraft();
+          if (gesture.target !== null) commitSeek(gesture.target);
+        }}
+        onPointerCancel={clearSeekDraft}
+        onLostPointerCapture={clearSeekDraft}
+      />
     </div>
     <div className="watch-control-row">
       <div className="watch-controls-left">
@@ -324,17 +360,7 @@ export default function WatchPlayerControls({
             <div className="watch-quality-title">Quality</div>
             <button type="button" className={quality === "auto" ? "active" : ""} role="menuitemradio" aria-checked={quality === "auto"} onClick={() => void onChangeQuality("auto")}><span>Auto <small>(recommended)</small></span><em>{quality === "auto" && resolvedQuality ? `${resolvedQuality}p` : ""}</em></button>
             {sourceHeight > 0 && <button type="button" className={quality === "original" || quality === "original-aac" ? "active" : ""} role="menuitemradio" aria-checked={quality === "original" || quality === "original-aac"} onClick={() => void onChangeQuality("original")}><span>{sourceHeight}p</span><em>Original</em></button>}
-            {qualityLevels.map((height) => <button type="button" key={height} className={quality === String(height) ? "active" : ""} role="menuitemradio" aria-checked={quality === String(height)} onClick={() => void onChangeQuality(String(height))}><span>{height}p</span></button>)}
-            {onSetPlaybackRate ? <div className="watch-speed-setting" role="group" aria-label="Playback speed"><div className="watch-quality-title">Speed</div><div className="watch-speed-options">{[0.5, 0.75, 1, 1.25, 1.5, 2].map((rate) => <button type="button" key={rate} className={Math.abs(playbackRate - rate) < 0.001 ? "active" : ""} role="menuitemradio" aria-checked={Math.abs(playbackRate - rate) < 0.001} onClick={() => onSetPlaybackRate(rate)}>{rate === 1 ? "Normal" : `${rate}×`}</button>)}</div></div> : null}
-            <div className="watch-buffer-setting">
-              <label htmlFor="watch-buffer-size">Buffer memory</label>
-              <select id="watch-buffer-size" value={playbackPreferences.buffer_size_mb} onChange={(event) => onUpdateBufferSize(Number(event.target.value) as PlaybackPreferences["buffer_size_mb"])}>
-                <option value="100">100 MB</option>
-                <option value="250">250 MB</option>
-                <option value="500">500 MB</option>
-              </select>
-              <small>Maximum used for transcoded playback.</small>
-            </div>
+            {qualityLevels.map((height) => <button type="button" key={height} className={quality === String(height) ? "active" : ""} role="menuitemradio" aria-checked={quality === String(height)} onClick={() => void onChangeQuality(String(height))}><span>{height}p</span>{height === sourceHeight ? <em>Compressed</em> : null}</button>)}
           </div>}
           <button type="button" className="watch-quality-trigger" aria-label={`Video quality: ${qualityCompactLabel}`} aria-haspopup="menu" aria-expanded={qualityMenuOpen} onClick={onToggleQualityMenu} disabled={qualityBusy}><span className="watch-quality-label">{qualityTriggerLabel}</span><span className="watch-quality-compact-label">{qualityCompactLabel}</span></button>
         </div>}

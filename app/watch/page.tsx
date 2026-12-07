@@ -5,13 +5,14 @@ import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useSta
 import { createPortal } from "react-dom";
 import { playsAlongside } from "../lib/library-playback";
 import Hls from "hls.js";
-import { cachedFragmentLoader, canDirectPlayVideo, preferredAudioTrack, preloadSegments, willStreamCopyVideo, type VideoInfo } from "../lib/episode-preload";
+import { cachedFragmentLoader, canDirectPlayVideo, preferredAudioTrack, preloadSegments, type VideoInfo } from "../lib/episode-preload";
 import { canBufferQueueVideo, nearbyQueueItems, QUEUE_PRELOAD_BYTES } from "../lib/queue-preload";
 import { authFetch, getSessionUser, reportClientError, reportClientPerformance } from "../lib/auth";
 import { beginPlaybackTrace, playbackTracePhase, traceFromParams, writePlaybackTrace } from "../lib/playback-trace";
 import { commonFolder, librarySubtreeUrl, playbackUserStateUrl, queueFetchScopes, sharedJson } from "../lib/watch-requests";
 import { API_BASE, apiEntryToMediaItem, episodeNumbers, isMovieWatch, isShowWatch, readStoredVolumePosition, resolveEpisodeMetadata, applyMediaVolume, readMediaVolumePosition, resumeMediaVolume, releaseMediaVolume, stableId, supportedFormats, type ApiLibraryEntry, type MediaItem } from "../lib/media";
 import { DEFAULT_CAPTION_PREFERENCES, DEFAULT_PLAYBACK_PREFERENCES, normalizeImageSeconds, playbackPreferencesFromState, type CaptionPreferences, type PlaybackPreferences } from "../lib/playback";
+import { createPlaybackDiskBuffer } from "../lib/playback-disk-buffer";
 import { clearPlaybackHandoff, readPlaybackHandoff } from "../lib/playback-handoff";
 import { savesWatchProgress, episodeFinished, mergeWatchProgress, readLocalWatchProgress, selectSeriesEpisode, writeLocalWatchProgress } from "../lib/watch-progress";
 import { readReturnBrowseSnapshot, updateSnapshotOrganization, updateSnapshotPlayback } from "../lib/browse-cache";
@@ -35,7 +36,8 @@ import { useWatchRoomSync } from "../lib/use-watch-room-sync";
 import { WatchTogetherPlayerButton } from "../WatchTogether";
 
 type WatchDetails = { queueSource?: QueueSource; src: string; sourcePath?: string; offline?: boolean; offlineBundleId?: string; offlineFileId?: string; name: string; size: string; folder: string; series?: string; imdbId?: string; season?: number; episode?: number; customQueue: boolean; queueLabel?: string; queueFolder?: string; queueSort?: string; queueDirection?: string; queueShuffle: boolean; queueShuffleSeed?: string; startAt: number; playIntent: boolean; playAttemptId?: string; playAttemptStartedAt?: number; kind: string; moviesTv: boolean; catalogKind?: "movie" | "series" | "episode" };
-type SubtitleTrack = { label: string; language: string; url: string; mode?: "burn_in"; stream_index?: number };
+type SubtitleTrack = { label: string; language: string; url: string; mode?: "burn_in" | "preparing"; stream_index?: number; progress?: number };
+type SubtitleTextStatus = { ready: number[]; complete: boolean; failed: boolean; progress: number };
 type AudioTrack = { stream_index: number; label: string; language: string; is_default: boolean };
 type CaptionCue = { start: number; end: number; text: string };
 type CaptionStatus = { state: "idle" | "loading" | "ready" | "error"; label: string };
@@ -82,9 +84,6 @@ type TitleMetadata = { id?: string; name: string; videos?: EpisodeMetadata[] };
 const PLAYBACK_QUEUE_KEY = "tms:playback-queue:v1";
 const LEGACY_PLAYBACK_QUEUE_KEY = "framebox:playback-queue:v1";
 const PLAYBACK_QUEUE_ORDER_KEY = "tms:playback-queue-order:v1";
-const TRANSCODE_AUDIO_BITRATE = 256_000;
-const TRANSCODE_MIN_BUFFER_SECONDS = 90;
-const TRANSCODE_MAX_BUFFER_SECONDS = 3_600;
 const TAB_TITLE_SUFFIX = "TMS - Tariq's Media Server";
 
 const isPhoneLayout = () => typeof window !== "undefined"
@@ -178,20 +177,6 @@ const movieTitleCandidate = (details: WatchDetails) => {
     : fileLabel(details.name);
 };
 
-const transcodeBitrateForHeight = (height: number) => {
-  if (height >= 1080) return 6_000_000;
-  if (height >= 720) return 3_500_000;
-  if (height >= 480) return 1_800_000;
-  return 900_000;
-};
-
-const transcodeBufferSeconds = (quality: string, fallbackHeight: number, bufferSizeMb: PlaybackPreferences["buffer_size_mb"]) => {
-  if (quality === "auto") return TRANSCODE_MIN_BUFFER_SECONDS;
-  const height = Number(quality) || fallbackHeight || 720;
-  const seconds = Math.floor(bufferSizeMb * 1_000_000 * 8 / (transcodeBitrateForHeight(height) + TRANSCODE_AUDIO_BITRATE));
-  return Math.max(TRANSCODE_MIN_BUFFER_SECONDS, Math.min(TRANSCODE_MAX_BUFFER_SECONDS, seconds));
-};
-
 // `crypto.randomUUID()` is only exposed in secure browser contexts. Remote
 // viewers can load TMS over plain HTTP, so keep transcode session cleanup
 // working there too.
@@ -228,12 +213,6 @@ const subtitleSource = (track: SubtitleTrack) => {
   if (track.url.startsWith("/api/remote-subtitle")) return "Remote";
   if (track.url.startsWith("/api/embedded-subtitle")) return "Embedded";
   return "Local";
-};
-
-const playMediaSafely = (video: HTMLMediaElement) => {
-  void video.play().catch((error: unknown) => {
-    if (!(error instanceof DOMException && error.name === "AbortError")) console.error("Video playback failed", error);
-  });
 };
 
 const seededQueueRank = (seed: string, value: string) => {
@@ -562,6 +541,16 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
   // Playback quality per video: whether it started, and how often it stalled
   // once playing. Seeks and quality switches are not counted as stalls.
   const playbackQualityRef = useRef({ src: "", openedAt: 0, intent: false, started: false, failed: false, mode: "direct", quality: "", watchedMs: 0, lastTickAt: 0, stallCount: 0, stallMs: 0, stallStartedAt: 0 });
+  const connectionRef = useRef({
+    source: "",
+    session: "",
+    streamKey: "",
+    delivery: "direct",
+    lastReportAt: 0,
+    downloads: [] as { bytes: number; ms: number; ttfb_ms: number }[],
+    stalls: [] as { position: number; duration_ms: number; started_at: number }[],
+    stallPosition: 0,
+  });
   const flushPlaybackQuality = useCallback(() => {
     const session = playbackQualityRef.current;
     if (session.stallStartedAt) {
@@ -632,6 +621,7 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
     }
   }, [volume, muted]);
   const [tracks, setTracks] = useState<SubtitleTrack[]>([]);
+  const [subtitlePrepProgress, setSubtitlePrepProgress] = useState(0);
   const [audioTracks, setAudioTracks] = useState<AudioTrack[]>([]);
   const [selectedAudioStream, setSelectedAudioStream] = useState<number | null>(null);
   // Enabled captions are a per-account preference, loaded with user state.
@@ -657,6 +647,7 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
   const [queueMenuPosition, setQueueMenuPosition] = useState<{ left: number; top: number } | null>(null);
   const [qualityBusy, setQualityBusy] = useState(false);
   const [playbackError, setPlaybackError] = useState("");
+  const [blockedAutoplaySource, setBlockedAutoplaySource] = useState<string | null>(null);
   const [controlsVisible, setControlsVisible] = useState(true);
   const [captionControlsOffset, setCaptionControlsOffset] = useState(0);
   const [queue, setQueueState] = useState<MediaItem[]>([]);
@@ -1374,7 +1365,20 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
       });
       return;
     }
-    playMediaSafely(media);
+    const source = media.currentSrc || media.src;
+    void media.play().then(() => {
+      if (media === videoRef.current) setBlockedAutoplaySource(null);
+    }).catch((error: unknown) => {
+      if (error instanceof DOMException && error.name === "AbortError") return;
+      if (error instanceof DOMException && error.name === "NotAllowedError" && media === videoRef.current) {
+        if ((media.currentSrc || media.src) === source) {
+          setBlockedAutoplaySource(source);
+          setControlsVisible(true);
+        }
+        return;
+      }
+      console.error("Video playback failed", error);
+    });
   }, []);
 
   useEffect(() => {
@@ -1879,6 +1883,7 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
     };
   }, []);
 
+  const subtitleSyncPath = details && !details.offline ? detailsMediaPath(details) : "";
   useEffect(() => {
     if (caption === "off") return;
     const track = tracks[Number(caption)];
@@ -1887,9 +1892,28 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
       setCues([]);
       return;
     }
+    if (track.mode === "preparing") {
+      // Image subtitles are being converted to text; they appear once ready.
+      setCues([]);
+      setCaptionStatus({ state: "loading", label: "Preparing captions…" });
+      return;
+    }
     const sourceLabel = subtitleSource(track);
     let cancelled = false;
-    void fetch(`${API_BASE}${track.url}`).then((response) => {
+    // Downloaded subtitles are often timed for another release; the server
+    // fits them to this file's own subtitle timing.
+    const remoteTrack = track.url.startsWith("/api/remote-subtitle");
+    const subtitleUrl = remoteTrack && subtitleSyncPath
+      ? `${track.url}&video_path=${encodeURIComponent(subtitleSyncPath)}`
+      : track.url;
+    const abort = new AbortController();
+    const requestSubtitle = async () => {
+      const url = `${API_BASE}${subtitleUrl}`;
+      const options: RequestInit = { signal: abort.signal, cache: remoteTrack ? "no-store" : "default" };
+      const response = await fetch(url, options);
+      return remoteTrack && response.status === 503 && !abort.signal.aborted ? fetch(url, options) : response;
+    };
+    void requestSubtitle().then((response) => {
       if (!response.ok) throw new Error("Subtitle request failed");
       return response.text();
     }).then((source) => {
@@ -1901,8 +1925,41 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
       setCues([]);
       setCaptionStatus({ state: "error", label: `${sourceLabel} captions failed` });
     });
-    return () => { cancelled = true; };
-  }, [caption, tracks]);
+    return () => { cancelled = true; abort.abort(); };
+  }, [caption, tracks, subtitleSyncPath]);
+
+  const preparingSubtitles = tracks.some((track) => track.mode === "preparing");
+  useEffect(() => {
+    if (!preparingSubtitles || !subtitleSyncPath) return;
+    const path = encodeURIComponent(subtitleSyncPath);
+    let cancelled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const poll = async () => {
+      try {
+        const response = await fetch(`${API_BASE}/api/subtitle-text-status?video_path=${path}`);
+        const status = response.ok ? await response.json() as SubtitleTextStatus : null;
+        if (cancelled) return;
+        if (status) {
+          setSubtitlePrepProgress(status.progress);
+          if (status.failed || status.complete) {
+            const next = await fetch(`${API_BASE}/api/subtitles?video_path=${path}`);
+            const nextTracks = next.ok ? await next.json() as SubtitleTrack[] : null;
+            if (!cancelled && nextTracks) setTracks(nextTracks);
+            return;
+          }
+          if (status.ready.length > 0) {
+            setTracks((current) => current.map((track) => track.mode === "preparing" && track.stream_index !== undefined && status.ready.includes(track.stream_index) ? { ...track, mode: undefined } : track));
+          }
+        }
+      } catch {
+        // Keep polling; the next attempt reports the current state.
+      }
+      if (!cancelled) timer = setTimeout(() => void poll(), 4000);
+    };
+    setSubtitlePrepProgress(tracks.find((track) => track.mode === "preparing")?.progress ?? 0);
+    timer = setTimeout(() => void poll(), 4000);
+    return () => { cancelled = true; if (timer) clearTimeout(timer); };
+  }, [preparingSubtitles, subtitleSyncPath]);
 
   useEffect(() => {
     if (!captionSelectionLoaded || caption !== "off" || tracks.length === 0) return;
@@ -2393,11 +2450,19 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
     if (!session.started || session.stallStartedAt || video.paused || video.seeking || qualityBusyRef.current || playbackStartupPending()) return;
     session.stallStartedAt = performance.now();
     session.stallCount += 1;
+    connectionRef.current.stallPosition = video.currentTime + streamOffsetRef.current;
   };
   const tickPlaybackQuality = (video: HTMLVideoElement) => {
     const session = playbackQualityRef.current;
     const now = performance.now();
     if (session.stallStartedAt && !video.paused && video.readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) {
+      const connection = connectionRef.current;
+      connection.stalls.push({
+        position: connection.stallPosition,
+        duration_ms: now - session.stallStartedAt,
+        started_at: Math.round(performance.timeOrigin + session.stallStartedAt),
+      });
+      if (connection.stalls.length > 16) connection.stalls.shift();
       session.stallMs += now - session.stallStartedAt;
       session.stallStartedAt = 0;
     }
@@ -2406,6 +2471,59 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
     }
     session.lastTickAt = now;
   };
+
+  const reportPlaybackConnection = useEffectEvent(() => {
+    const video = videoRef.current;
+    if (!details || details.offline || details.kind !== "video" || !video || video.paused || video.ended) return;
+    const connection = connectionRef.current;
+    if (connection.source !== details.src) {
+      connection.source = details.src;
+      connection.session = createTranscodeSessionId();
+    }
+    const now = performance.now();
+    const position = video.currentTime;
+    const hls = hlsRef.current;
+    const level = hls?.levels[hls.currentLevel];
+    let bufferAhead = 0;
+    for (let index = 0; index < video.buffered.length; index++) {
+      if (video.buffered.start(index) <= position && position <= video.buffered.end(index)) {
+        bufferAhead = video.buffered.end(index) - position;
+        break;
+      }
+    }
+    const frames = video.getVideoPlaybackQuality?.();
+    const body = {
+      session: connection.session,
+      path: detailsMediaPath(details),
+      delivery: hls ? connection.delivery : "direct",
+      quality,
+      stream_key: hls ? connection.streamKey : "",
+      rendition_height: level?.height || video.videoHeight,
+      rendition_bitrate_bps: level?.bitrate || 0,
+      interval_ms: connection.lastReportAt ? now - connection.lastReportAt : 0,
+      position: position + streamOffsetRef.current,
+      duration: sourceDurationRef.current || duration || 0,
+      playing: true,
+      buffer_ahead_s: bufferAhead,
+      stalled_now: Boolean(playbackQualityRef.current.stallStartedAt),
+      downloads: connection.downloads.splice(0),
+      stalls: connection.stalls.splice(0),
+      dropped_frames: frames?.droppedVideoFrames || 0,
+      total_frames: frames?.totalVideoFrames || 0,
+      buffer_setting: playbackPreferences.buffer_gb ? `${playbackPreferences.buffer_gb} GB` : "browser",
+      device_class: isPhoneLayout() ? "mobile" : "desktop",
+    };
+    connection.lastReportAt = now;
+    void authFetch(`${API_BASE}/api/playback-diagnostics`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    }).catch(() => undefined);
+  });
+  useEffect(() => {
+    const timer = window.setInterval(() => reportPlaybackConnection(), 12_000);
+    return () => window.clearInterval(timer);
+  }, []);
   const finishLoadingTarget = (video: HTMLVideoElement) => {
     if (video.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) return;
     setBufferingWithoutPosition(false);
@@ -2419,7 +2537,7 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
     resumeOverride?: number,
     force = false,
     playAfterSwitch?: boolean,
-    bufferSizeOverride?: PlaybackPreferences["buffer_size_mb"],
+    bufferSizeOverride?: PlaybackPreferences["buffer_gb"],
     audioStreamOverride?: number | null,
     subtitleStreamOverride?: number | null,
     allowCopyVideo = true,
@@ -2439,7 +2557,7 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
     }
     const requestId = ++qualityRequestRef.current;
     const resumeAt = resumeOverride ?? currentTime;
-    const bufferSizeMb = bufferSizeOverride ?? playbackPreferences.buffer_size_mb;
+    const bufferGb = bufferSizeOverride ?? playbackPreferences.buffer_gb;
     shouldPlayRef.current = playAfterSwitch ?? !video.paused;
     qualityBusyRef.current = true;
     setQualityBusy(true);
@@ -2479,7 +2597,7 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
       const subtitleParam = selectedSubtitleStream === null ? "" : `&subtitle_stream=${encodeURIComponent(selectedSubtitleStream)}`;
       const useCopyVideo = originalWithAac && videoCopyableRef.current && allowCopyVideo;
       const copyParam = useCopyVideo ? "&copy_video=true" : "";
-      const response = await fetch(`${API_BASE}/api/transcode?video_path=${encodeURIComponent(path)}&quality=${encodeURIComponent(streamQuality)}&start=${Math.max(0, Math.floor(resumeAt))}&buffer_size_mb=${bufferSizeMb}&session=${encodeURIComponent(session)}${attemptParam}${audioParam}${subtitleParam}${copyParam}`);
+      const response = await fetch(`${API_BASE}/api/transcode?video_path=${encodeURIComponent(path)}&quality=${encodeURIComponent(streamQuality)}&start=${Math.max(0, Math.floor(resumeAt))}&buffer_gb=${bufferGb}&session=${encodeURIComponent(session)}${attemptParam}${audioParam}${subtitleParam}${copyParam}`);
       if (!response.ok) throw new Error("Quality switch failed");
       const { url, offset } = await response.json() as { url: string; offset: number; session: string };
       if (requestId !== qualityRequestRef.current || activeTranscodeSessionRef.current !== session) {
@@ -2492,25 +2610,50 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
         video.pause();
         video.removeAttribute("src");
         video.load();
-        const targetBufferSeconds = transcodeBufferSeconds(streamQuality, sourceHeightRef.current || sourceHeight, bufferSizeMb);
+        const connection = connectionRef.current;
+        const recordDownload = (sample: typeof connection.downloads[number]) => {
+          connection.downloads.push(sample);
+          if (connection.downloads.length > 32) connection.downloads.shift();
+        };
+        const diskBuffer = createPlaybackDiskBuffer(bufferGb, video, recordDownload);
         const hls = new Hls({
-          fLoader: cachedFragmentLoader(Hls.DefaultConfig.loader, preloadedFragmentsRef.current),
+          fLoader: cachedFragmentLoader(Hls.DefaultConfig.loader, preloadedFragmentsRef.current, diskBuffer?.read),
           // A copied stream begins at the keyframe before the resume point.
           // Starting on that keyframe avoids decoding hidden frames first. Stay
           // within the 2-second loading-target tolerance used by seeks.
           startPosition: resumeAt - offset > 2 ? resumeAt - offset : 0,
           enableWorker: true,
-          // Fixed-quality media playlists do not advertise a BANDWIDTH value, so
-          // hls.js cannot turn maxBufferSize into a forward-buffer duration itself.
-          maxBufferLength: targetBufferSeconds,
-          maxMaxBufferLength: 3600,
-          maxBufferSize: bufferSizeMb * 1_000_000,
+          // Give the disk prefetch a lead without filling the media buffer with
+          // the same fragments. Browser mode lets hls.js back off at quota.
+          maxBufferLength: diskBuffer ? 30 : 600,
+          maxMaxBufferLength: diskBuffer ? 45 : 600,
           backBufferLength: 30,
           manifestLoadingMaxRetry: 4,
           levelLoadingMaxRetry: 4,
           fragLoadingMaxRetry: 6,
         });
         hlsRef.current = hls;
+        diskBuffer?.attach(hls);
+        if (connection.source !== details.src) {
+          connection.source = details.src;
+          connection.session = session;
+          connection.lastReportAt = 0;
+          connection.stalls = [];
+        }
+        connection.streamKey = url.split("/")[2] ?? "";
+        connection.delivery = useCopyVideo ? "copy" : "transcode";
+        connection.downloads = [];
+        hls.on(Hls.Events.FRAG_LOADED, (_event, { frag }) => {
+          if (hlsRef.current !== hls) return;
+          connection.streamKey = new URL(frag.url).pathname.split("/")[2] || connection.streamKey;
+          const { loaded, loading } = frag.stats;
+          if (loaded <= 0 || loading.end <= loading.start) return;
+          recordDownload({
+            bytes: loaded,
+            ms: loading.end - loading.start,
+            ttfb_ms: Math.max(0, loading.first - loading.start),
+          });
+        });
         hls.loadSource(streamUrl);
         hls.attachMedia(video);
         hls.on(Hls.Events.LEVEL_SWITCHED, (_event, data) => {
@@ -2648,8 +2791,23 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
     setMediaSessionSyncId((id) => id + 1);
     const video = videoRef.current;
     if (!video) return;
-    const target = Math.min(duration || 0, Math.max(0, targetTime));
+    const totalDuration = sourceDurationRef.current || duration || (quality === "original" ? video.duration : 0);
+    const target = Math.min(totalDuration || 0, Math.max(0, targetTime));
     if (roomSyncActive && !fromRoom) sendWatchRoomCommand("seek", { position: target });
+    // Seeking to the source end must not create an empty HLS stream there.
+    // That stream can fail and restore this episode at its starting position.
+    if (totalDuration > 0 && target >= totalDuration) {
+      if (effectiveLoop) {
+        seekTo(0, true);
+        return;
+      }
+      const media = backgroundAudioRef.current ?? video;
+      media.pause();
+      updateLoadingTarget(null);
+      setCurrentTime(totalDuration);
+      completePlayback(media);
+      return;
+    }
     if (backgroundAudioRef.current) {
       backgroundAudioRef.current.currentTime = Math.max(0, target - streamOffsetRef.current);
       setCurrentTime(target);
@@ -2767,32 +2925,6 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
     });
   };
 
-  const updateBufferSize = (buffer_size_mb: PlaybackPreferences["buffer_size_mb"]) => {
-    const previous = playbackPreferences;
-    const next = { ...previous, buffer_size_mb };
-    setPlaybackPreferences(next);
-    void authFetch(`${API_BASE}/api/playback-preferences`, {
-      method: "PUT",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(next),
-    }).then((response) => {
-      if (!response.ok) throw new Error(`HTTP ${response.status}`);
-      if (hlsRef.current) {
-        const streamQuality = quality === "original-aac"
-          ? String(sourceHeightRef.current || sourceHeight || qualityLevels[0] || 720)
-          : quality;
-        const targetBufferSeconds = transcodeBufferSeconds(streamQuality, sourceHeightRef.current || sourceHeight, buffer_size_mb);
-        hlsRef.current.config.maxBufferLength = targetBufferSeconds;
-        hlsRef.current.config.maxMaxBufferLength = TRANSCODE_MAX_BUFFER_SECONDS;
-        hlsRef.current.config.maxBufferSize = buffer_size_mb * 1_000_000;
-        hlsRef.current.startLoad(videoRef.current?.currentTime ?? 0, true);
-      }
-    }).catch(() => {
-      setPlaybackPreferences(previous);
-      setPlaybackError("Could not save buffer preference");
-    });
-  };
-
   useEffect(() => {
     if (!details || details.kind === "image") return;
     let cancelled = false;
@@ -2814,7 +2946,9 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
         if (cancelled || !info) return;
         sourceHeightRef.current = info.source_height;
         setSourceHeight(info.source_height);
-        setQualityLevels(info.levels.filter((height) => height !== info.source_height));
+        // The source height stays listed as a re-encoded option: "Original"
+        // copies the source bitstream, which can exceed the viewer's bandwidth.
+        setQualityLevels(info.levels);
         videoCopyableRef.current = canDirectPlayVideo(info, videoRef.current);
         directPlaybackCompatibleRef.current = info.audio_compatible && videoCopyableRef.current;
         const availableAudioTracks = info.audio_tracks ?? [];
@@ -2935,9 +3069,6 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
         const streamQuality = String(info.source_height);
         if (quality === "original" && info.audio_compatible && canDirectPlayVideo(info, videoRef.current) && info.audio_tracks.length <= 1 && subtitle === null) {
           if (canBufferQueueVideo(nextQueueItem)) setPreparedVideo({ slot: 1 - activeVideoSlot, src: nextQueueItem.src! });
-          return;
-        }
-        if (willStreamCopyVideo(info, videoRef.current, subtitle)) {
           return;
         }
         session = createTranscodeSessionId();
@@ -3361,14 +3492,17 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
     lastActivityRef.current = { signature, sentAt: Date.now() };
     sendPlaybackActivity(details, event, position, sourceDurationRef.current || duration || video.duration || 0);
   };
+  const completePlayback = (video: HTMLMediaElement) => {
+    saveProgress(video, true);
+    reportPlayback("completed", video);
+    if (!effectiveLoop && effectivePreferences.auto_next_enabled) goToQueueItem(nextQueueItem, true);
+  };
   const handlePlaybackEnded = (video: HTMLMediaElement) => {
     const absolutePosition = video.currentTime + streamOffsetRef.current;
     const totalDuration = sourceDurationRef.current || duration || (quality === "original" ? video.duration : 0);
     const completed = totalDuration > 0 && absolutePosition >= totalDuration - 2;
     if (completed) {
-      saveProgress(video, true);
-      reportPlayback("completed", video);
-      if (!effectiveLoop && effectivePreferences.auto_next_enabled) goToQueueItem(nextQueueItem, true);
+      completePlayback(video);
       return;
     }
     saveProgress(video);
@@ -3387,7 +3521,7 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
     }
     seekTo(segment.end);
   };
-  const seekPreviewUrl = seekHover && details && !details.offline ? `${API_BASE}/api/preview-frame?${new URLSearchParams({ video_path: detailsMediaPath(details), time: seekHover.frameTime.toFixed(2), ...(burnedSubtitleStream === null ? {} : { subtitle_stream: String(burnedSubtitleStream) }) })}` : "";
+  const seekPreviewUrl = seekHover && details && !details.offline ? `${API_BASE}/api/preview-frame?${new URLSearchParams({ video_path: detailsMediaPath(details), time: seekHover.frameTime.toFixed(2) })}` : "";
   const [mediaSessionSyncId, setMediaSessionSyncId] = useState(0);
 
   const stopBackgroundAudio = () => {
@@ -3735,11 +3869,11 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
     if (!companionRef.current || !foregroundRef.current) void clearNativeMediaSession();
   }, []);
 
-  const qualityTriggerLabel = qualityBusy ? "Loading…" : quality === "auto" ? `Auto${resolvedQuality ? ` · ${resolvedQuality}p` : ""}` : quality === "original-aac" ? `Original · ${resolvedQuality || sourceHeight}p` : quality === "original" && !sourceHeight ? "Original" : `${resolvedQuality || sourceHeight}p`;
+  const qualityTriggerLabel = qualityBusy ? "Loading…" : quality === "auto" ? `Auto${resolvedQuality ? ` · ${resolvedQuality}p` : ""}` : quality === "original-aac" ? `Original · ${resolvedQuality || sourceHeight}p` : quality === "original" && !sourceHeight ? "Original" : quality === String(sourceHeight) ? `${sourceHeight}p · Compressed` : `${resolvedQuality || sourceHeight}p`;
   const qualityCompactLabel = qualityBusy ? "…" : quality === "auto" ? (resolvedQuality ? `${resolvedQuality}p` : "Auto") : quality === "original-aac" ? `${resolvedQuality || sourceHeight}p` : quality === "original" && !sourceHeight ? "Original" : `${resolvedQuality || sourceHeight}p`;
   const renderCaptionTrack = (track: SubtitleTrack, index: number, closeMenu: () => void) => {
     const active = caption === String(index);
-    return <button key={track.url} className={active ? `active ${captionStatus.state}` : ""} role="menuitemradio" aria-checked={active} onClick={() => { const sourceLabel = subtitleSource(track); const source = captionSource(track); const video = videoRef.current; const resumeAt = currentTime; const shouldContinue = video ? !video.paused : playing; const nextBurnedStream = track.mode === "burn_in" ? track.stream_index ?? null : null; setBurnedSubtitleStream(nextBurnedStream); setCaption(String(index)); saveCaptionsEnabled(true); saveCaptionSelection({ source, track_label: track.label }); setCues([]); setCaptionStatus(nextBurnedStream === null ? { state: "loading", label: `Loading ${sourceLabel.toLowerCase()} captions…` } : { state: "ready", label: "Local PGS" }); closeMenu(); if (nextBurnedStream !== null || burnedSubtitleStream !== null) void changeQuality(quality, resumeAt, true, shouldContinue, undefined, undefined, nextBurnedStream); }}><span>{track.label}</span><em>{active && captionStatus.state === "loading" ? "Loading…" : track.mode === "burn_in" ? "Local PGS" : subtitleSource(track)}</em></button>;
+    return <button key={track.url} className={active ? `active ${captionStatus.state}` : ""} role="menuitemradio" aria-checked={active} onClick={() => { const sourceLabel = subtitleSource(track); const source = captionSource(track); const video = videoRef.current; const resumeAt = currentTime; const shouldContinue = video ? !video.paused : playing; const nextBurnedStream = track.mode === "burn_in" ? track.stream_index ?? null : null; setBurnedSubtitleStream(nextBurnedStream); setCaption(String(index)); saveCaptionsEnabled(true); saveCaptionSelection({ source, track_label: track.label }); setCues([]); setCaptionStatus(nextBurnedStream === null ? { state: "loading", label: `Loading ${sourceLabel.toLowerCase()} captions…` } : { state: "ready", label: "Local PGS" }); closeMenu(); if (nextBurnedStream !== null || burnedSubtitleStream !== null) void changeQuality(quality, resumeAt, true, shouldContinue, undefined, undefined, nextBurnedStream); }}><span>{track.label}</span><em>{track.mode === "preparing" ? `Preparing… ${Math.round(subtitlePrepProgress * 100)}%` : active && captionStatus.state === "loading" ? "Loading…" : track.mode === "burn_in" ? "Local PGS" : subtitleSource(track)}</em></button>;
   };
   function handleVideoMetadata(video: HTMLVideoElement) {
     if (!details) return;
@@ -3818,7 +3952,8 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
   const isBuffering = loadingTarget !== null || bufferingWithoutPosition;
   const isTranscodingBusy = qualityBusy || (details?.kind === "video" && !audioCompatibilityChecked);
   const isInitialPlaybackLoad = details?.kind !== "image" && shouldPlayRef.current && !playing && (currentTime === 0 || !metadataLoaded || qualityBusy || !audioCompatibilityChecked);
-  const showLoadingOverlay = !details || isBuffering || isTranscodingBusy || isInitialPlaybackLoad;
+  const autoplayBlocked = blockedAutoplaySource !== null && !playing && !qualityBusy;
+  const showLoadingOverlay = !autoplayBlocked && (!details || isBuffering || isTranscodingBusy || isInitialPlaybackLoad);
 
   const loadingText = !details
     ? (catalogResolveError || "Loading video…")
@@ -3892,6 +4027,9 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
             {canPip && details?.kind !== "image" && <button type="button" className={`watch-pip-control ${pip ? "active" : ""}`} onClick={(event) => { event.stopPropagation(); togglePip(); }} onPointerDown={(event) => { event.stopPropagation(); showControls(); }} aria-label={pip ? "Exit picture-in-picture" : "Picture-in-picture"} title={pip ? "Exit picture-in-picture" : "Picture-in-picture"}>
               <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="16" rx="2" ry="2" /><rect x="12" y="11" width="7" height="5" rx="1" ry="1" /></svg>
             </button>}
+            {autoplayBlocked && details?.kind !== "image" && <div className="watch-buffering-overlay watch-load-stalled">
+              <button type="button" onClick={(event) => { event.stopPropagation(); if (videoRef.current) playSafely(videoRef.current); }}>Tap to resume</button>
+            </div>}
             {showLoadingOverlay && details?.kind !== "image" && (loadStalled
               ? <div className="watch-buffering-overlay watch-load-stalled" role="alert">
                   <span>{videoLoadError ? "The video could not be loaded or decoded. Check the server connection and media format." : "The server has not sent a playable frame yet."}</span>
@@ -3943,8 +4081,7 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
           fontFamily: captionPreferences.font_family === "serif" ? "Georgia, serif" : captionPreferences.font_family === "monospace" ? "ui-monospace, monospace" : "inherit",
         }}>{activeCue.text}</div>}
         <WatchPlayerControls
-          playbackRate={playbackRate}
-          onSetPlaybackRate={changePlaybackRate}
+          key={details?.src}
           watchTogether={!companionInstance && details && !details.offline && details.kind !== "audio" ? <WatchTogetherPlayerButton onStartRoom={startRoomHere} /> : null}
           details={details}
           duration={duration}
@@ -3987,7 +4124,6 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
           onUpdateAutoSkip={updateAutoSkip}
           onUpdateAutoNext={updateAutoNext}
           onUpdateImageSeconds={updateImageSeconds}
-          onUpdateBufferSize={updateBufferSize}
           loopEnabled={effectiveLoop}
           onToggleLoop={() => { if (roomSyncActive) sendWatchRoomCommand("settings", { settings: { loop_enabled: !effectiveLoop }, reason: "loop" }); else setLoopEnabled((value) => !value); }}
           favorite={favorite}

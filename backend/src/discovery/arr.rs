@@ -450,7 +450,13 @@ async fn reserve(
     if bytes == 0 {
         // Search/approval has no known payload. Drop legacy ceiling-sized
         // reservations; enforce quota when a release or metadata has a size.
+        // Rewriting (and fsyncing) an unchanged ledger every tick held the
+        // shared persistence lock long enough to stall playback heartbeats.
+        let before = ledger.reservations.len();
         release_storage_reservation(&mut ledger, &key);
+        if ledger.reservations.len() == before {
+            return Ok(());
+        }
         return write_storage_ledger(&state.storage_path, &ledger).await.map_err(internal);
     }
     if !reserve_storage_with_override(

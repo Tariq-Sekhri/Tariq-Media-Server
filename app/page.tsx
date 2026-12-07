@@ -18,7 +18,7 @@ import { catalogTitleQueries, resolveCatalogTitle } from "./lib/catalog-title";
 import { browseTagFilters } from "./lib/browse-tag-filters";
 import { queueSourceForItem, startPagedShuffle, startPlaybackQueue, writeQueueSource, type QueueSource } from "./lib/playback-queue";
 import { authFetch, canAccessAdminPanel, clearSession, getSessionToken, getSessionUser, hasAdminPermission, isAbortError, logOut, reportClientError, reportClientPerformance } from "./lib/auth";
-import { DEFAULT_PLAYBACK_PREFERENCES, normalizeImageSeconds, playbackPreferencesFromState, type PlaybackPreferences } from "./lib/playback";
+import { DEFAULT_PLAYBACK_PREFERENCES, normalizeImageSeconds, PLAYBACK_BUFFER_OPTIONS, playbackPreferencesFromState, type PlaybackBuffer, type PlaybackPreferences } from "./lib/playback";
 import { clearBrowseSnapshot, readBrowseSnapshot, restoreBrowseScroll, saveBrowseSnapshot, shouldDeferLibraryRefetch, updateSnapshotScroll } from "./lib/browse-cache";
 import { readCachedAspectRatio, readCachedThumbFrame, writeCachedAspectRatio, writeCachedThumbFrame } from "./lib/thumb-cache";
 import { useViewportMedia } from "./lib/use-viewport-load";
@@ -1457,6 +1457,7 @@ export default function Home() {
   const [settingsError, setSettingsError] = useState("");
   const [playbackPreferences, setPlaybackPreferences] = useState<PlaybackPreferences>(DEFAULT_PLAYBACK_PREFERENCES);
   const [savingImageSeconds, setSavingImageSeconds] = useState(false);
+  const [savingPlaybackBuffer, setSavingPlaybackBuffer] = useState(false);
   const [deviceSessions, setDeviceSessions] = useState<DeviceSession[]>([]);
   const [storageQuota, setStorageQuota] = useState<StorageQuota | null>(null);
   const [revokingDeviceSession, setRevokingDeviceSession] = useState("");
@@ -5356,6 +5357,26 @@ export default function Home() {
       setSettingsError(error instanceof Error ? error.message : "Could not save image duration");
     } finally {
       setSavingImageSeconds(false);
+    }
+  };
+  const savePlaybackBuffer = async (buffer_gb: PlaybackBuffer) => {
+    const previous = playbackPreferences.buffer_gb;
+    const next = { ...playbackPreferences, buffer_gb };
+    setPlaybackPreferences(next);
+    setSavingPlaybackBuffer(true);
+    setSettingsError("");
+    try {
+      const response = await authFetch(`${API_BASE}/api/playback-preferences`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(next),
+      });
+      if (!response.ok) throw new Error(`Server returned ${response.status}`);
+    } catch {
+      setPlaybackPreferences((current) => ({ ...current, buffer_gb: previous }));
+      setSettingsError("Could not save the playback buffer.");
+    } finally {
+      setSavingPlaybackBuffer(false);
     }
   };
   const saveLoadAllItems = async (enabled: boolean) => {
@@ -9500,6 +9521,14 @@ export default function Home() {
             <div className="settings-body" ref={settingsBodyRef}>
             <section id="settings-playback" className="settings-panel" aria-label="Playback" hidden={settingsView !== "playback"}>
               <LibraryPlaybackSettings libraries={Object.keys(libraries)} displayName={libraryDisplayName} />
+              <label className="profile-playback-option">
+                <span>Playback buffer</span>
+                <select className="rounded-lg border border-[#343a42] bg-[#0d1115] px-2.5 py-2 text-sm text-[#e8ebed]" value={playbackPreferences.buffer_gb}
+                  disabled={savingPlaybackBuffer} onChange={(event) => void savePlaybackBuffer(Number(event.target.value) as PlaybackBuffer)}>
+                  {PLAYBACK_BUFFER_OPTIONS.map((size) => <option key={size} value={size}>{size ? `${size} GB on disk` : "Browser maximum"}</option>)}
+                </select>
+                <small>Disk buffering applies to streamed video in supported browsers.</small>
+              </label>
               <label className="profile-playback-option">
                 <span>Time per image</span>
                 <ImageDurationControl idPrefix="profile-image-seconds" value={playbackPreferences.image_seconds} disabled={savingImageSeconds} onChange={(seconds) => void saveImageSeconds(seconds)} />

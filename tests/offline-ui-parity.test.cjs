@@ -90,8 +90,9 @@ const OFFLINE_DIFFERENCES = [
   { file: 'app/watch/page.tsx', match: 'if (details.offline && details.customQueue) {', count: 1, reason: 'Restores a queue of local files.' },
   { file: 'app/watch/page.tsx', match: 'if (details.offline && requestedQuality !== "original") {', count: 1, reason: 'Transcoding needs the server.' },
   { file: 'app/watch/page.tsx', match: 'if (details.offline || details.kind === "audio") {', count: 1, reason: 'Local files and audio bypass video inspection.' },
-  { file: 'app/watch/page.tsx', match: 'if (!details || details.offline ||', count: 2, reason: 'Room creation and episode preloading require server media.' },
+  { file: 'app/watch/page.tsx', match: 'if (!details || details.offline ||', count: 3, reason: 'Room creation, episode preloading, and server connection diagnostics require server media.' },
   { file: 'app/watch/page.tsx', match: 'const seekPreviewUrl = seekHover && details && !details.offline ?', count: 1, reason: 'Seek previews are rendered by the server.' },
+  { file: 'app/watch/page.tsx', match: 'const subtitleSyncPath = details && !details.offline ?', count: 1, reason: 'Remote subtitle retiming and server-side OCR status polling require server media.' },
   { file: 'app/MiniAudioPlayer.tsx', match: 'if (!item.offline && item.path &&', count: 1, reason: 'Progress of streamed audio is reported to the server.' },
   { file: 'app/MiniAudioPlayer.tsx', match: 'if (target.offline) {', count: 1, reason: 'Favorites of downloads are queued for sync.' },
 ];

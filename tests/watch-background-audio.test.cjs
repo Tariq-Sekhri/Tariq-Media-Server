@@ -62,19 +62,21 @@ test('background next starts audio directly, while normal video and audio resume
   for (const [continuing, background] of [[true, false], [false, true], [false, false]]) {
     let audioStarts = 0;
     let mediaStarts = 0;
-    const video = {};
+    const makeMedia = (src) => ({ currentSrc: src, play: () => { mediaStarts++; return Promise.resolve(); } });
+    const video = makeMedia('/video.mp4');
     const context = vm.createContext({
       videoRef: ref(video), backgroundAudioRef: ref(null),
       continueBackgroundAudioRef: ref(continuing), nativeBackgroundRef: ref(background),
       useCallback: handler => handler,
       backgroundAudioCallbacksRef: ref({ start: async () => { audioStarts++; } }),
-      playMediaSafely: () => { mediaStarts++; }, setPlaybackError() {},
+      setBlockedAutoplaySource() {}, setControlsVisible() {}, setPlaybackError() {},
+      DOMException, console,
     });
     const play = load(context, 'playSafely');
     play(video);
     assert.equal(audioStarts, continuing || background ? 1 : 0);
     assert.equal(mediaStarts, continuing || background ? 0 : 1);
-    context.backgroundAudioRef.current = {};
+    context.backgroundAudioRef.current = makeMedia('/audio.m4a');
     play(context.backgroundAudioRef.current);
     assert.equal(mediaStarts, continuing || background ? 1 : 2);
   }

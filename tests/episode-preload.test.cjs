@@ -4,7 +4,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const ts = require('typescript');
 const { load } = require('./load-ts.cjs');
-const { preferredAudioTrack, preloadSegments, cachedFragmentLoader, canDirectPlayVideo, willStreamCopyVideo } = load('app/lib/episode-preload.ts', { performance });
+const { preferredAudioTrack, preloadSegments, cachedFragmentLoader, canDirectPlayVideo } = load('app/lib/episode-preload.ts', { performance });
 
 const watchSource = fs.readFileSync('app/watch/page.tsx', 'utf8');
 const watchAst = ts.createSourceFile('watch.tsx', watchSource, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -92,18 +92,7 @@ test('direct playback checks video codec and HEVC Main 10 independently of AAC a
   assert.equal(canDirectPlayVideo({}, { canPlayType: () => '' }), true);
 });
 
-test('willStreamCopyVideo matches 8-bit H.264 without burned subtitles when supported', () => {
-  const supported = { canPlayType: () => 'probably' };
-  const unsupported = { canPlayType: () => '' };
-  assert.equal(willStreamCopyVideo({ video_codec: 'h264', video_profile: 'High' }, supported, null), true);
-  assert.equal(willStreamCopyVideo({ video_codec: 'h264', video_profile: 'High 10' }, supported, null), false);
-  assert.equal(willStreamCopyVideo({ video_codec: 'h264', video_profile: 'High' }, supported, 3), false);
-  assert.equal(willStreamCopyVideo({ video_codec: 'hevc', video_profile: 'Main' }, supported, null), false);
-  assert.equal(willStreamCopyVideo({ video_codec: 'vp9', video_profile: 'Profile 0' }, supported, null), false);
-  assert.equal(willStreamCopyVideo({ video_codec: 'h264', video_profile: 'High' }, unsupported, null), false);
-});
-
-test('next-episode preload effect stays stable across pause/resume, skips copy-video transcode preload, and handles 204', async () => {
+test('next-episode preload effect stays stable across pause/resume, preloads stream-copied H.264 through the normal copy path, and handles 204', async () => {
   const effectCall = findPreloadEffectCall();
   const deps = effectCall.arguments[1];
   assert.ok(ts.isArrayLiteralExpression(deps), 'preload useEffect must have dependency array');
@@ -150,7 +139,6 @@ test('next-episode preload effect stays stable across pause/resume, skips copy-v
       rememberQueueDuration() {},
       preferredAudioTrack,
       canDirectPlayVideo,
-      willStreamCopyVideo,
       canBufferQueueVideo: () => false,
       setPreparedVideo() {},
       createTranscodeSessionId: () => 'preload-session',
@@ -183,7 +171,8 @@ test('next-episode preload effect stays stable across pause/resume, skips copy-v
     return { fetchedUrls, preloadedFragmentsRef, nextPreloadRef, context, cleanup };
   };
 
-  // 1. Stream-copied 8-bit H.264 prewarms qualities + user-state without /api/transcode preload.
+  // 1. Stream-copied 8-bit H.264 preloads via /api/transcode with copy_video (the backend never truncates a copy).
+  const copyBytes = new Uint8Array([4, 5]).buffer;
   const h264Run = await runEffect({
     info: {
       source_height: 1080,
@@ -192,11 +181,13 @@ test('next-episode preload effect stays stable across pause/resume, skips copy-v
       audio_compatible: true,
       audio_tracks: [{ stream_index: 1, language: 'jpn', is_default: true }, { stream_index: 2, language: 'eng', is_default: false }],
     },
+    playlistText: '#EXTM3U\n#EXTINF:2.0,\nsegment_00000.ts\n',
+    segments: { 'http://localhost:3000/transcodes/k/segment_00000.ts': copyBytes },
   });
   assert.ok(h264Run.fetchedUrls.some((u) => u.startsWith('/api/qualities')));
-  assert.ok(h264Run.fetchedUrls.includes('/api/user-state'));
-  assert.equal(h264Run.fetchedUrls.some((u) => u.startsWith('/api/transcode')), false);
-  assert.equal(h264Run.nextPreloadRef.current, null);
+  const copyPreload = h264Run.fetchedUrls.find((u) => u.startsWith('/api/transcode'));
+  assert.ok(copyPreload && /preload=true/.test(copyPreload) && /copy_video=true/.test(copyPreload));
+  assert.equal(h264Run.preloadedFragmentsRef.current.get('http://localhost:3000/transcodes/k/segment_00000.ts'), copyBytes);
   h264Run.cleanup();
 
   // 2. 204 response clears nextPreloadRef and preserves existing fragments until real preload succeeds.
@@ -290,7 +281,8 @@ test('changeQuality clears stale preloaded fragments, retries recoverable HLS er
     quality: 'original',
     qualityRequestRef: ref(0),
     currentTime: 92,
-    playbackPreferences: { buffer_size_mb: 500 },
+    playbackPreferences: { buffer_gb: 0 },
+    connectionRef: ref({ source: '', downloads: [], stalls: [] }),
     shouldPlayRef: ref(true),
     activeTranscodeSessionRef: ref(null),
     nextPreloadRef: ref(null),
@@ -303,7 +295,7 @@ test('changeQuality clears stale preloaded fragments, retries recoverable HLS er
     detailsMediaPath: (d) => d.path,
     createTranscodeSessionId: () => `sess-${++sessionSeq}`,
     cachedFragmentLoader,
-    transcodeBufferSeconds: () => 60,
+    createPlaybackDiskBuffer: () => undefined,
     reportClientPerformance() {},
     playSafely() {},
     setQualityMenuOpen() {},

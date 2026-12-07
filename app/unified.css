@@ -6218,13 +6218,8 @@ body .discover-title-dialog .discover-dialog-header { position: static; flex: 0 
   .watch-page--mini .watch-mini-compact-title b { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; -webkit-line-clamp: unset; font-size: 14px; line-height: 20px; }
   .watch-page--mini .watch-mini-compact-title small { line-height: 18px; }
 }
-.watch-speed-setting { padding: 8px 4px 4px; border-top: 1px solid #2b3137; }
-.watch-speed-options { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 6px; padding: 6px 4px; }
-.watch-quality-menu .watch-speed-options button { justify-content: center; min-height: 44px; padding: 0 6px; border: 1px solid #343b43; border-radius: 8px; }
-.watch-quality-menu .watch-speed-options button.active { border-color: #9882ef; background: #2a2440; color: #fff; }
 @media (max-width: 760px) {
   .watch-page:not(.watch-page--mini) :is(.watch-speed-control,.watch-pip-control) { display: none !important; }
-  .watch-quality-menu .watch-speed-options button { min-height: 48px; }
 }
 .watch-seek-thumb { position: absolute; top: 50%; z-index: 2; width: 14px; height: 14px; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px #0009; transform: translate(-50%,-50%); }
 .watch-page--mini .watch-seek-thumb { display: none; }
