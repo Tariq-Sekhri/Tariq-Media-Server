@@ -30,5 +30,8 @@ junction = "2"
 raw-window-handle = "0.6"
 rfd = "0.15"
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.dev.package.memchr]
 opt-level = 3

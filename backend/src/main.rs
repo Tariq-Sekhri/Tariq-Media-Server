@@ -40,6 +40,7 @@ mod discovery;
 mod qbit;
 mod preview_discovery;
 mod playback_diagnostics;
+mod transcode_retention;
 mod subtitle_ocr;
 mod uploads;
 mod watch_rooms;
@@ -1943,6 +1944,7 @@ async fn main() {
         .await;
     playback_diagnostics::spawn_served_logger();
     playback_diagnostics::spawn_runtime_stall_logger();
+    transcode_retention::start(state.clone());
     {
         let state = state.clone();
         playback_diagnostics::spawn_playback_end_watcher(move || {
@@ -4151,8 +4153,15 @@ async fn file_access_guard(
     let Some(access) = file_access(&state, request.headers()).await else {
         return StatusCode::UNAUTHORIZED.into_response();
     };
+    let cache_key = match &rule {
+        FileRule::Transcode(key) => Some(key.clone()),
+        _ => None,
+    };
     if !file_rule_allows(&state, &access, rule).await {
         return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(key) = cache_key {
+        transcode_retention::note_access(&key);
     }
     next.run(request).await
 }
@@ -16829,6 +16838,7 @@ async fn ensure_transcode(
         tokio::time::sleep(Duration::from_millis(100)).await;
     };
     if !input.is_file() { return Err(StatusCode::NOT_FOUND); }
+    transcode_retention::note_access(key);
     let directory = state.transcodes_dir.join(key);
     let playlist = directory.join("stream.m3u8");
     // Backfill ownership when reusing caches created before source tracking.
