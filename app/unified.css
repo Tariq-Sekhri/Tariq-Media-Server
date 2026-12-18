@@ -7355,6 +7355,11 @@ progress.episode-progress::-moz-progress-bar { background: #b6a3ff; }
 .admin-user-storage progress::-moz-progress-bar { border-radius: 999px; background: #a38ce8; }
 
 .catalog-cover-menu, .catalog-cover-imdb { display: none; }
+.unified-layout .catalog-poster-badges { display: contents; }
+.unified-layout .thumb:has(> .card-select) .catalog-runtime-badge {
+  left: 42px;
+  max-width: calc(100% - 52px);
+}
 
 /* Phone catalog cards use the same poster controls as desktop. */
 @media (max-width: 760px) {
@@ -7364,14 +7369,56 @@ progress.episode-progress::-moz-progress-bar { background: #b6a3ff; }
   .unified-layout .media-grid:has(> .catalog-title-card:only-child):not(.library-home-grid) {
     grid-template-columns: minmax(0, min(100%, 300px)) !important;
   }
-  .unified-layout .media-card.catalog-title-card .thumb > .catalog-kind-badge {
-    display: inline-flex !important;
+  .unified-layout .media-card.catalog-title-card .thumb > .catalog-poster-badges {
+    position: absolute;
     left: 8px;
-    top: auto;
     bottom: 8px;
+    z-index: 4;
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 5px;
+    max-width: calc(100% - 16px);
+    pointer-events: none;
+  }
+  .unified-layout .media-card.catalog-title-card .thumb:has(> .card-select) > .catalog-poster-badges {
+    left: 40px;
+    max-width: calc(100% - 48px);
+  }
+  .unified-layout:not(.aggregate-results) .media-grid:not(.library-home-grid) .catalog-title-card:has(> .catalog-cover-imdb) .thumb > .catalog-poster-badges {
+    max-width: calc(100% - 76px);
+  }
+  .unified-layout .media-card.catalog-title-card .thumb .catalog-kind-badge {
+    position: static;
+    display: inline-flex !important;
+    left: auto;
+    top: auto;
+    bottom: auto;
     width: auto;
     min-width: 64px;
     min-height: 28px;
+  }
+  .unified-layout .media-card.catalog-title-card .thumb .catalog-runtime-badge {
+    position: static;
+    left: auto;
+    bottom: auto;
+    min-height: 24px;
+    max-width: 100%;
+    padding: 5px 7px;
+    font-size: 10.5px;
+    line-height: 1.15;
+  }
+  .unified-layout .media-card:not(.catalog-title-card) .thumb > .catalog-runtime-badge {
+    left: 8px;
+    bottom: 8px;
+    min-height: 24px;
+    max-width: calc(100% - 64px);
+    padding: 5px 7px;
+    font-size: 10.5px;
+    line-height: 1.15;
+  }
+  .unified-layout.aggregate-results .media-card.catalog-title-card .thumb > .catalog-poster-badges {
+    display: none !important;
   }
   .unified-layout .media-card.catalog-title-card .thumb > .star {
     display: grid;

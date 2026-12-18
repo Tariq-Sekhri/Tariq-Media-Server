@@ -75,12 +75,19 @@ $newVersion = switch ($bumpType) {
 }
 
 $androidBuild = Get-Content -LiteralPath $androidBuildPath -Raw
-if ($androidBuild -notmatch 'versionCode\s+(\d+)') {
+$versionCodePattern = "(versionCode\s*(?:=\s*\(project\.findProperty\('ciVersionCode'\)\s*\?:\s*'|=\s*|\s+))(\d+)"
+if ($androidBuild -notmatch $versionCodePattern) {
     throw "$androidBuildPath does not contain versionCode"
 }
-$newVersionCode = [int]$Matches[1] + 1
-$androidBuild = Replace-FirstMatch -Text $androidBuild -Pattern 'versionCode\s+\d+' -Replacement "versionCode $newVersionCode"
-$androidBuild = Replace-FirstMatch -Text $androidBuild -Pattern 'versionName\s+"[^"]+"' -Replacement "versionName `"$newVersion`""
+$newVersionCode = [int]$Matches[2] + 1
+$androidBuild = Replace-FirstMatch -Text $androidBuild -Pattern $versionCodePattern -Replacement ('${1}' + $newVersionCode)
+
+$versionNamePattern = '(versionName\s*(?:=\s*project\.findProperty\(''ciVersionName''\)\s*\?:\s*"|=\s*"|\s+"))([^"]+)(")'
+$updatedAndroidBuild = Replace-FirstMatch -Text $androidBuild -Pattern $versionNamePattern -Replacement ('${1}' + $newVersion + '${3}')
+if ($updatedAndroidBuild -eq $androidBuild) {
+    throw "$androidBuildPath does not contain versionName"
+}
+$androidBuild = $updatedAndroidBuild
 
 $packageJson = Set-JsonVersionField -Json $packageJson -OldVersion $oldVersion -NewVersion $newVersion -Label 'package.json'
 

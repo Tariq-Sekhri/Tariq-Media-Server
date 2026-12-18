@@ -14,7 +14,7 @@ import { API_BASE, ancestorTags, inheritedTags, resolveEpisodeMetadata, apiEntry
 import { completeSearchToken, fuzzyMatches, matchesSearchQuery, parseSearchQuery, searchCompletionContext, searchFields } from "./lib/search";
 import { buildSearchSuggestions, canSuggestLibraryPath, searchSuggestionItemPath, type SearchSuggestion, type SuggestionKind } from "./lib/search-suggestions";
 import { offlineFolderCovers } from "./lib/offline-covers";
-import { catalogTitleQueries, resolveCatalogTitle } from "./lib/catalog-title";
+import { catalogTitleQueries, formatEpisodeTiming, formatMovieTiming, formatSeriesTiming, resolveCatalogTitle, type CardTiming } from "./lib/catalog-title";
 import { browseTagFilters } from "./lib/browse-tag-filters";
 import { queueSourceForItem, startPagedShuffle, startPlaybackQueue, writeQueueSource, type QueueSource } from "./lib/playback-queue";
 import { authFetch, canAccessAdminPanel, clearSession, getSessionToken, getSessionUser, hasAdminPermission, isAbortError, logOut, reportClientError, reportClientPerformance } from "./lib/auth";
@@ -48,6 +48,7 @@ import { cancelUploadSession, isIgnoredUploadFile, isUploadAbort, listUploadSess
 import Discover from "./discover/Discover";
 import CachedArtworkImage from "./CachedArtworkImage";
 import MenuIcon from "./MenuIcon";
+import packageInfo from "../package.json";
 
 type Section = "discover" | "library" | "recent" | "new" | "favorites" | "playlists" | "offline" | "trash" | "notes";
 type SortField = "opened" | "date" | "name" | "size" | "length" | "type";
@@ -169,6 +170,8 @@ const indexSidebarTree = (entries: MediaItem[]): Record<string, MediaItem[]> => 
   if (item.kind === "folder" && item.path) tree[item.path] ??= [];
   return tree;
 }, {});
+type CatalogFilter = "all" | "movie" | "series";
+const parseCatalogFilter = (value: string | null): CatalogFilter => value === "movies" ? "movie" : value === "shows" ? "series" : "all";
 const libraryApiUrl = (sort: SortField, direction: SortDirection, folder?: string | null, offset = 0, limit?: number) => {
   const params = new URLSearchParams({ sort, direction });
   if (folder) {
@@ -303,15 +306,6 @@ const formatListDuration = (seconds?: number) => {
   return hours
     ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}`
     : `${minutes}:${String(remainder).padStart(2, "0")}`;
-};
-const movieFinishTime = (runtime?: string) => {
-  if (!runtime) return "";
-  const hours = Number(runtime.match(/(\d+)\s*h/i)?.[1] ?? 0);
-  const minutes = Number(runtime.match(/(\d+)\s*m(?:in)?/i)?.[1] ?? 0);
-  const totalMinutes = hours * 60 + minutes;
-  if (!totalMinutes) return "";
-  const finish = new Date(Date.now() + totalMinutes * 60_000);
-  return `Finishes at ${finish.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}`;
 };
 const formatJobStoppedTime = (timestamp?: number) => {
   if (!timestamp) return "";
@@ -643,6 +637,21 @@ function VideoPreviewThumb({ src, className, videoPath, onRatio }: { src: string
       style={videoReady ? undefined : { opacity: 0 }}
     /> : null}
   </div>;
+}
+
+function CatalogRuntimeBadge({ timing }: { timing: CardTiming }) {
+  return (
+    <span
+      className="catalog-runtime-badge pointer-events-none absolute bottom-[10px] left-[10px] z-[4] inline-flex min-h-[28px] max-w-[calc(100%-20px)] flex-wrap items-center gap-x-1.5 rounded-[7px] border border-solid border-[rgba(255,255,255,0.2)] bg-[rgba(12,15,18,0.88)] px-[9px] py-[6px] text-[12px] leading-none font-semibold tracking-[0.01em] text-white tabular-nums shadow-[0_2px_10px_rgba(0,0,0,0.45)] backdrop-blur-[8px]"
+      aria-label={timing.ariaLabel}
+      suppressHydrationWarning
+    >
+      <span className="whitespace-nowrap text-white">{timing.primary}</span>
+      {timing.finish && (
+        <span className="whitespace-nowrap font-semibold text-[rgba(255,255,255,0.88)]">({timing.finish})</span>
+      )}
+    </span>
+  );
 }
 
 function CatalogArtwork({ src, name, initial, metadataPending }: { src?: string; name: string; initial: string; metadataPending: boolean }) {
@@ -1248,6 +1257,9 @@ export default function Home() {
     if (urlDirection === "asc" || urlDirection === "desc") return urlDirection;
     return readLibraryBrowsePrefs(params.get("folder")).sortDirection;
   });
+  const [catalogFilter, setCatalogFilter] = useState<CatalogFilter>(() => typeof window === "undefined" ? "all" : parseCatalogFilter(new URLSearchParams(window.location.search).get("type")));
+  const [clockNow, setClockNow] = useState(() => Date.now());
+  const clockMinuteRef = useRef(Math.floor(Date.now() / 60_000));
   const [preview, setPreview] = useState<MediaItem | null>(null);
   const [toast, setToast] = useState("");
   const [currentFolder, setCurrentFolder] = useState<string | null>(() => {
@@ -1521,6 +1533,7 @@ export default function Home() {
   const restoredVisibleLimitRef = useRef(Math.max(initialSnapshot?.clientVisibleLimit ?? LIBRARY_PAGE_SIZE, LIBRARY_PAGE_SIZE));
   const paginationKeyInitializedRef = useRef(false);
   const [libraries, setLibraries] = useState<Record<string, LibraryConfig>>(() => initialSnapshot?.libraries ?? {});
+  const catalogFilterAvailable = section === "library" && !activeSearch.trim() && Boolean(currentFolder) && !currentFolder!.includes("/") && libraries[currentFolder!]?.content_type === "movies_tv";
   const [folderCovers, setFolderCovers] = useState<Record<string, string>>(() => initialSnapshot?.folderCovers ?? {});
   const [titleMetadata, setTitleMetadata] = useState<Record<string, TitleMetadata>>(() => initialSnapshot?.titleMetadata ?? {});
   const uploadInput = useRef<HTMLInputElement>(null);
@@ -2411,6 +2424,7 @@ export default function Home() {
         setActivePlaylistId(nextSection === "playlists" ? nextPlaylist || null : null);
         setActiveTags(normalizeActiveTags(nextTags.length ? nextTags : [savedBrowsePrefs.tag]));
       }
+      setCatalogFilter(parseCatalogFilter(params.get("type")));
       setSort(validSortField(nextSort) ?? savedBrowsePrefs.sort);
       setSortDirection(nextDirection === "asc" ? "asc" : nextDirection === "desc" ? "desc" : savedBrowsePrefs.sortDirection);
       setLibraryView(savedBrowsePrefs.view);
@@ -2487,6 +2501,7 @@ export default function Home() {
       if (currentFolder && (section === "library" || section === "offline")) params.set("folder", currentFolder);
       if (section === "playlists" && activePlaylistId) params.set("playlist", activePlaylistId);
       activeTags.forEach((tag) => params.append("tag", tag));
+      if (catalogFilterAvailable && catalogFilter !== "all") params.set("type", catalogFilter === "movie" ? "movies" : "shows");
     }
     if (section === "discover") {
       const current = new URLSearchParams(window.location.search);
@@ -2504,7 +2519,7 @@ export default function Home() {
       window.history.pushState(null, "", nextUrl);
       syncAppShell();
     }
-  }, [activePlaylistId, activeSearch, activeTags, currentFolder, section, sort, sortDirection]);
+  }, [activePlaylistId, activeSearch, activeTags, catalogFilter, catalogFilterAvailable, currentFolder, section, sort, sortDirection]);
 
   useEffect(() => {
     if (!sessionUser) return;
@@ -2845,7 +2860,9 @@ export default function Home() {
   useEffect(() => {
     if (selectedSuggestion) document.getElementById(`suggestion-${selectedSuggestion}`)?.scrollIntoView({ block: "nearest" });
   }, [selectedSuggestion]);
-  const isServerPagedFolder = Boolean(currentFolder && section === "library" && !activeSearch.trim() && !query.trim() && activeTags.length === 0);
+  // Movies & TV library roots list titles; let them narrow to movies or shows.
+  const catalogFilterActive = catalogFilterAvailable && catalogFilter !== "all";
+  const isServerPagedFolder = Boolean(currentFolder && section === "library" && !activeSearch.trim() && !query.trim() && activeTags.length === 0 && !catalogFilterActive);
   const recursiveFavorites = section === "library" && Boolean(currentFolder) && activeTags.includes(FAVORITES_FILTER);
   const favoriteBrowseItems = useMemo(() => {
     if (!recursiveFavorites) return items;
@@ -2910,6 +2927,14 @@ export default function Home() {
       next = next.filter((item) => activeTags.every((tag) => tag === FAVORITES_FILTER ? item.favorite : item.tags.includes(tag)));
     }
     if (!activeSearch.trim() && query.trim()) next = next.filter((item) => matchesSearchQuery(item, query));
+    if (catalogFilterActive) next = next.filter((item) => {
+      // The backend classifies titles from a full scan; only fall back to
+      // local evidence for entries it did not annotate.
+      if (item.catalogKind === "series" || item.catalogKind === "episode") return catalogFilter === "series";
+      if (item.catalogKind === "movie") return catalogFilter === "movie";
+      if (item.kind === "folder" && item.path) return mediaEvidenceForFolder(items, item.path).kind === catalogFilter;
+      return item.kind === "video" && catalogFilter === "movie";
+    });
     if (section !== "offline" && !playlistsOffline && !sessionUser?.is_admin) next = next.filter((item) => {
       const libraryPath = (item.parent ?? item.name).split("/")[0];
       return libraries[libraryPath]?.members.some((member) => member.can_view && member.name.toLowerCase() === sessionUser?.name.toLowerCase());
@@ -2948,7 +2973,7 @@ export default function Home() {
       return (comparison || a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: "base" }) || (a.path ?? "").localeCompare(b.path ?? "")) * direction;
     });
     return next;
-  }, [activePlaylistId, activeSearch, activeTags, currentFolder, favoriteBrowseItems, isServerPagedFolder, items, libraries, offlineAllMediaItems, offlineBrowseItems, playlistSourceItems, playlists, playlistsOffline, query, section, serverHasMore, sessionUser?.is_admin, sessionUser?.name, sort, sortDirection, trashItems, frozenOpenedOrder]);
+  }, [activePlaylistId, activeSearch, activeTags, catalogFilter, catalogFilterActive, currentFolder, favoriteBrowseItems, isServerPagedFolder, items, libraries, offlineAllMediaItems, offlineBrowseItems, playlistSourceItems, playlists, playlistsOffline, query, section, serverHasMore, sessionUser?.is_admin, sessionUser?.name, sort, sortDirection, trashItems, frozenOpenedOrder]);
   const currentLibraryPath = currentFolder?.split("/")[0] ?? null;
   const currentLibrary = currentLibraryPath ? libraries[currentLibraryPath] ?? defaultLibraryConfig() : null;
   const currentLibraryType = currentLibrary?.content_type ?? "mixed";
@@ -3266,11 +3291,75 @@ export default function Home() {
       : displayVisible;
     return source.filter((item) => (item.kind === "video" || item.kind === "audio" || item.kind === "image") && item.src && item.path);
   }, [activeSearch, activeTags.length, currentFolder, displayVisible, offlineAllMediaItems, query, section]);
-  const paginationKey = `${currentFolder ?? ""}\u0000${activeSearch.trim() || query.trim()}\u0000${section}\u0000${sort}\u0000${sortDirection}\u0000${activeTags.join("\u0001")}`;
+  const paginationKey = `${currentFolder ?? ""}\u0000${activeSearch.trim() || query.trim()}\u0000${section}\u0000${sort}\u0000${sortDirection}\u0000${activeTags.join("\u0001")}\u0000${catalogFilterActive ? catalogFilter : ""}`;
   const visibleLimit = playbackPreferences.load_all_items ? 999999 : (pagination.key === paginationKey ? pagination.limit : restoredVisibleLimitRef.current);
   const targetCacheKey = libraryCachePageKey(currentFolder, sort, sortDirection);
   const rendersServerPageDirectly = isServerPagedFolder && clientFilterLoadedFolderKey !== targetCacheKey;
   const renderedVisible = useMemo(() => rendersServerPageDirectly ? displayVisible : displayVisible.slice(0, visibleLimit), [displayVisible, rendersServerPageDirectly, visibleLimit]);
+  const hasVisibleTimedCard = useMemo(
+    () => renderedVisible.some((item) => !item.trashed && (
+      Boolean(catalogTitleForItem(item))
+      || (item.kind === "video" && Boolean(episodeNumbers(`${item.parent ?? ""}/${item.name}`)))
+    )),
+    [catalogTitleForItem, renderedVisible],
+  );
+
+  const activeEpisodeBySeries = useMemo(() => {
+    const best = new Map<string, { season: number; episode: number; remainingSeconds: number; updated: number }>();
+    for (const [path, state] of Object.entries(playback)) {
+      if (!state || state.completed || !Number.isFinite(state.duration) || state.duration < 60) continue;
+      if (!Number.isFinite(state.position) || state.position < 30) continue;
+      const remainingSeconds = state.duration - state.position;
+      if (remainingSeconds < 60) continue;
+      const parts = path.split("/");
+      if (parts.length < 3 || libraries[parts[0]]?.content_type !== "movies_tv") continue;
+      const ep = episodeNumbers(path);
+      if (!ep) continue;
+      const config = libraries[parts[0]];
+      const relative = parts.slice(1).join("/");
+      const customTitle = config?.title_folders?.find((folder) => relative.startsWith(`${folder}/`));
+      const seriesPath = customTitle ? `${parts[0]}/${customTitle}` : `${parts[0]}/${parts[1]}`;
+      const existing = best.get(seriesPath);
+      if (!existing || state.updated > existing.updated) {
+        best.set(seriesPath, { season: ep.season, episode: ep.episode, remainingSeconds, updated: state.updated });
+      }
+    }
+    return best;
+  }, [libraries, playback]);
+
+  useEffect(() => {
+    if (!hasVisibleTimedCard) return;
+    let timeoutId: number | undefined;
+    const scheduleNextMinute = () => {
+      if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      const delay = Math.floor(now / 60_000) !== clockMinuteRef.current ? 0 : 60_000 - (now % 60_000) + 50;
+      timeoutId = window.setTimeout(() => {
+        const nextNow = Date.now();
+        clockMinuteRef.current = Math.floor(nextNow / 60_000);
+        setClockNow(nextNow);
+        scheduleNextMinute();
+      }, delay);
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "visible") {
+        const nextNow = Date.now();
+        clockMinuteRef.current = Math.floor(nextNow / 60_000);
+        setClockNow(nextNow);
+        scheduleNextMinute();
+      } else if (timeoutId !== undefined) {
+        window.clearTimeout(timeoutId);
+        timeoutId = undefined;
+      }
+    };
+    scheduleNextMinute();
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      if (timeoutId !== undefined) window.clearTimeout(timeoutId);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+    };
+  }, [hasVisibleTimedCard]);
   const hasMoreVisible = rendersServerPageDirectly ? serverHasMore : ((currentFolder && section === "library" && !recursiveFavorites && serverHasMore) || renderedVisible.length < displayVisible.length);
   const hasMemoryCache = Boolean(libraryCache.current?.pages[targetCacheKey]);
   const visibleTotalCount = isServerPagedFolder && serverTotal > 0 ? serverTotal : displayVisible.length;
@@ -6673,9 +6762,15 @@ export default function Home() {
             )}
           </div>
           <div
-            className="account-menu"
+            className="account-menu flex items-center gap-2.5"
             onClick={(event) => event.stopPropagation()}
           >
+            <span
+              className="hidden min-[901px]:inline-block select-none whitespace-nowrap text-xs font-medium tracking-[0.02em] text-[#8a929b] tabular-nums"
+              title={`Version ${packageInfo.version}`}
+            >
+              v{packageInfo.version}
+            </span>
             <button
               type="button"
               className="avatar"
@@ -7389,6 +7484,13 @@ export default function Home() {
                   Empty trash
                 </button>
               )}
+              {catalogFilterAvailable && (
+                <div role="group" aria-label="Show titles" className="view-toggle">
+                  {([["all", "All"], ["movie", "Movies"], ["series", "Shows"]] as const).map(([value, label]) => (
+                    <button key={value} type="button" className={`!w-auto px-3 text-[13px] font-semibold ${catalogFilter === value ? "active" : ""}`} aria-pressed={catalogFilter === value} onClick={() => setCatalogFilter(value)}>{label}</button>
+                  ))}
+                </div>
+              )}
               {visible.length > 0 && <>{section !== "recent" && section !== "trash" && section !== "new" && !(visible.length <= 2 && visible.every(item => item.kind === "folder")) && <select aria-label="Sort files" value={`${sort}:${sortDirection}`} onChange={event => { const [field, direction] = event.target.value.split(":"); setSort(field as SortField); setSortDirection(direction as SortDirection); }}>
                 {([['opened','Recently opened','Least recently opened'],['date','Newest added','Oldest added'],['name','Name A–Z','Name Z–A'],['size','Largest','Smallest'],['length','Longest','Shortest'],['type','File type A–Z','File type Z–A']] as const).flatMap(([field,first,second]) => { const natural = field === 'name' || field === 'type' ? 'asc' : 'desc'; return (['asc','desc'] as const).map(direction => <option key={`${field}:${direction}`} value={`${field}:${direction}`}>{direction === natural ? first : second}</option>); })}
               </select>}
@@ -7525,6 +7627,46 @@ export default function Home() {
                       ? titleMetadata[titleMetadataKey(titleCardPath, evidence.kind)]
                       : undefined;
                   const metadataPending = Boolean(isTitle && evidence && !metadata && pendingTitleMetadata.has(titleMetadataKey(titleCardPath, evidence.kind)));
+                  const movieFallbackDurationSeconds =
+                    isTitle && evidence?.kind === "movie" && !item.trashed && item.kind === "folder" && !metadata?.runtime
+                      ? items.reduce<number | undefined>((longest, candidate) => {
+                          if (
+                            candidate.kind !== "video"
+                            || !candidate.path
+                            || !candidate.path.startsWith(`${titleCardPath}/`)
+                            || !candidate.duration
+                            || candidate.duration < 60
+                          ) return longest;
+                          if (/(?:^|\/)(?:extras?|trailers?|samples?)(?:\/|$)/i.test(candidate.path)) return longest;
+                          return longest && longest >= candidate.duration ? longest : candidate.duration;
+                        }, undefined)
+                      : undefined;
+                  const movieTiming = isTitle && evidence?.kind === "movie" && !item.trashed
+                    ? formatMovieTiming(
+                        {
+                          runtime: metadata?.runtime,
+                          durationSeconds: item.kind === "video" ? item.duration : movieFallbackDurationSeconds,
+                        },
+                        clockNow,
+                      )
+                    : null;
+                  const seriesTiming = isTitle && evidence?.kind === "series" && !item.trashed
+                    ? formatSeriesTiming(
+                        {
+                          runtime: metadata?.runtime,
+                          activeEpisode: activeEpisodeBySeries.get(titleCardPath) ?? null,
+                        },
+                        clockNow,
+                      )
+                    : null;
+                  const titleTiming: CardTiming | null = movieTiming
+                    ? {
+                        primary: movieTiming.length,
+                        finish: movieTiming.finish,
+                        label: movieTiming.label,
+                        ariaLabel: `${movieTiming.length}, finishes at ${movieTiming.finish}`,
+                      }
+                    : seriesTiming;
                   const titleCollection = itemPath
                     ? titleCollectionForPath(itemPath)
                     : null;
@@ -7595,6 +7737,20 @@ export default function Home() {
                   const episodeTitle = episodeMetadata?.name ?? episodeMetadata?.title;
                   const episodePlayback = episodeNumbersForItem ? playback[item.path ?? ""] : undefined;
                   const episodeProgress = episodePlayback?.completed ? 100 : episodePlayback?.duration ? Math.min(100, Math.max(0, episodePlayback.position / episodePlayback.duration * 100)) : 0;
+                  const episodeSeriesMetadata = episodeTitlePath
+                    ? titleMetadata[titleMetadataKey(episodeTitlePath, "series")]
+                    : undefined;
+                  const episodeTiming = !isTitle && episodeNumbersForItem && !item.trashed
+                    ? formatEpisodeTiming(
+                        {
+                          durationSeconds: item.duration ?? episodePlayback?.duration,
+                          fallbackRuntime: episodeSeriesMetadata?.runtime,
+                          positionSeconds: episodePlayback?.position,
+                          completed: episodePlayback?.completed,
+                        },
+                        clockNow,
+                      )
+                    : null;
                   if (!isTitle && episodeNumbersForItem && episodeTitle) {
                     displayName = (currentFolder === item.parent && !activeSearch.trim())
                       ? `Episode ${episodeNumbersForItem.episode} · ${episodeTitle}`
@@ -7695,8 +7851,14 @@ export default function Home() {
                         isLibrary={isLibrary}
                         coverImage={coverImage}
                         folderItemCount={folderItemCount}
-                        folderDescription={evidence?.kind === "series" ? `Series · ${folderItemCount} season${folderItemCount === 1 ? "" : "s"}` : titleKindLabel ?? undefined}
-                        durationLabel={formatListDuration(item.duration)}
+                        folderDescription={
+                          evidence?.kind === "series"
+                            ? ["Series", `${folderItemCount} season${folderItemCount === 1 ? "" : "s"}`, seriesTiming?.label].filter(Boolean).join(" · ")
+                            : titleTiming && titleKindLabel
+                              ? `${titleKindLabel} · ${titleTiming.label}`
+                              : titleKindLabel ?? undefined
+                        }
+                        durationLabel={titleTiming?.label ?? episodeTiming?.label ?? formatListDuration(item.duration)}
                         dragTarget={dragTarget === itemPath}
                         canMove={canMoveItem(item)}
                         selectionMode={selectionMode}
@@ -7866,32 +8028,29 @@ export default function Home() {
                                 onRatio={(ratio) => rememberVideoRatio(item, ratio)}
                               />
                             )}
-                            {item.kind !== "image" && (
+                            {item.kind !== "image" && !episodeTiming && (
                               <span className="scene-label" aria-hidden="true">
                                 {item.kind === "video" ? "▶" : item.kind === "file" ? "FILE" : "◉"}
                               </span>
                             )}
                           </>
                         )}
-                        {item.kind === "folder" && !isLibrary && (
-                          <span className={`folder-badge ${isTitle && evidence ? "catalog-kind-badge" : ""}`}>
-                            {isTitle && evidence && (evidence.kind === "movie" || evidence.kind === "series")
-                              ? <CatalogBadgeIcon kind={evidence.kind} />
-                              : <i className={`badge-icon ${isTitle && evidence ? evidence.kind : "folder"}`} aria-hidden="true" />}
-                            {isLibrary
-                              ? "Library"
-                              : (titleKindLabel ??
-                                (titleCollection?.kind === "soundtrack" ? "Soundtrack" : titleCollection?.kind === "extras" ? "Extras" : titleCollection ? "Season" : "Folder"))}
+                        {isTitle && evidence && !isLibrary ? (
+                          <div className="catalog-poster-badges">
+                            <span className="folder-badge catalog-kind-badge">
+                              {evidence.kind === "movie" || evidence.kind === "series"
+                                ? <CatalogBadgeIcon kind={evidence.kind} />
+                                : <i className={`badge-icon ${evidence.kind}`} aria-hidden="true" />}
+                              {titleKindLabel}
+                            </span>
+                            {titleTiming && <CatalogRuntimeBadge timing={titleTiming} />}
+                          </div>
+                        ) : item.kind === "folder" && !isLibrary ? (
+                          <span className="folder-badge">
+                            <i className="badge-icon folder" aria-hidden="true" />
+                            {titleCollection?.kind === "soundtrack" ? "Soundtrack" : titleCollection?.kind === "extras" ? "Extras" : titleCollection ? "Season" : "Folder"}
                           </span>
-                        )}
-                        {item.kind !== "folder" && isTitle && evidence && (
-                          <span className="folder-badge catalog-kind-badge">
-                            {evidence.kind === "movie" || evidence.kind === "series"
-                              ? <CatalogBadgeIcon kind={evidence.kind} />
-                              : null}
-                            {titleKindLabel}
-                          </span>
-                        )}
+                        ) : null}
                         {isTitle && metadata && evidence && !item.trashed && (
                           <button
                             className="catalog-play"
@@ -7956,6 +8115,7 @@ export default function Home() {
                           {episodeProgress > 0 && <progress className="episode-progress" aria-label={`${displayName}, ${Math.round(episodeProgress)} percent watched`} aria-valuetext={`${Math.round(episodeProgress)} percent watched`} value={Math.round(episodeProgress)} max={100} />}
                           {episodePlayback.completed && <span className="episode-watched"><span aria-hidden="true">✓</span> Watched</span>}
                         </>}
+                        {episodeTiming && <CatalogRuntimeBadge timing={episodeTiming} />}
                         {item.offline?.status === "downloading" && (
                           <span className="offline-card-status">
                             <strong>Downloading {item.offline.percent ?? 0}%</strong>

@@ -51,3 +51,165 @@ export async function resolveCatalogTitle<T extends { name: string }>(
   }
   throw new Error("No matching catalog title");
 }
+
+export type MovieTiming = {
+  minutes: number;
+  length: string;
+  finish: string;
+  label: string;
+};
+
+export function parseRuntimeMinutes(runtime?: string | null): number | null {
+  if (!runtime) return null;
+  const trimmed = runtime.trim();
+  if (!trimmed) return null;
+  const hoursMatch = trimmed.match(/(\d+)\s*h(?:ours?|rs?)?(?![a-z])/i);
+  const minutesMatch = trimmed.match(/(\d+)\s*m(?:in(?:ute)?s?)?(?![a-z])/i);
+  if (hoursMatch || minutesMatch) {
+    const total = Number(hoursMatch?.[1] ?? 0) * 60 + Number(minutesMatch?.[1] ?? 0);
+    return total > 0 ? total : null;
+  }
+  if (/^\d+$/.test(trimmed)) {
+    const total = Number(trimmed);
+    return total > 0 ? total : null;
+  }
+  return null;
+}
+
+export function formatMovieLength(totalMinutes: number): string {
+  const rounded = Math.round(totalMinutes);
+  if (!Number.isFinite(rounded) || rounded <= 0) return "";
+  const hours = Math.floor(rounded / 60);
+  const minutes = rounded % 60;
+  if (hours > 0 && minutes > 0) return `${hours}h ${String(minutes).padStart(2, "0")}m`;
+  if (hours > 0) return `${hours}h`;
+  return `${minutes}m`;
+}
+
+export type CardTiming = {
+  primary: string;
+  finish?: string;
+  label: string;
+  ariaLabel: string;
+};
+
+export type ActiveSeriesEpisode = {
+  season: number;
+  episode: number;
+  remainingSeconds: number;
+};
+
+const formatFinishClock = (targetMs: number, locale?: string) =>
+  new Date(targetMs)
+    .toLocaleTimeString(locale, { hour: "numeric", minute: "2-digit" })
+    .replace(/[\u202f\u00a0]/g, " ")
+    .toLowerCase();
+
+export function formatMovieTiming(
+  options: { runtime?: string | null; durationSeconds?: number | null },
+  nowMs = Date.now(),
+  locale?: string,
+): MovieTiming | null {
+  const durationMinutes =
+    typeof options.durationSeconds === "number" && Number.isFinite(options.durationSeconds) && options.durationSeconds >= 60
+      ? Math.round(options.durationSeconds / 60)
+      : null;
+  const minutes = durationMinutes ?? parseRuntimeMinutes(options.runtime);
+  if (!minutes || minutes <= 0) return null;
+  const length = formatMovieLength(minutes);
+  const finish = formatFinishClock(nowMs + minutes * 60_000, locale);
+  return {
+    minutes,
+    length,
+    finish,
+    label: `${length} (${finish})`,
+  };
+}
+
+export function formatSeriesTiming(
+  options: { runtime?: string | null; activeEpisode?: ActiveSeriesEpisode | null },
+  nowMs = Date.now(),
+  locale?: string,
+): CardTiming | null {
+  const active = options.activeEpisode;
+  if (active && Number.isFinite(active.remainingSeconds) && active.remainingSeconds >= 60) {
+    const minutes = Math.max(1, Math.round(active.remainingSeconds / 60));
+    const remaining = formatMovieLength(minutes);
+    const finish = formatFinishClock(nowMs + minutes * 60_000, locale);
+    const primary = `S${active.season}E${active.episode} · ${remaining} left`;
+    return {
+      primary,
+      finish,
+      label: `${primary} (${finish})`,
+      ariaLabel: `Season ${active.season} Episode ${active.episode}, ${remaining} left, finishes at ${finish}`,
+    };
+  }
+  const minutes = parseRuntimeMinutes(options.runtime);
+  if (!minutes || minutes <= 0) return null;
+  const length = formatMovieLength(minutes);
+  const finish = formatFinishClock(nowMs + minutes * 60_000, locale);
+  const primary = `~${length}/ep`;
+  return {
+    primary,
+    finish,
+    label: `${primary} (${finish})`,
+    ariaLabel: `About ${length} per episode, finishes at ${finish}`,
+  };
+}
+
+export function formatEpisodeTiming(
+  options: {
+    durationSeconds?: number | null;
+    fallbackRuntime?: string | null;
+    positionSeconds?: number | null;
+    completed?: boolean;
+  },
+  nowMs = Date.now(),
+  locale?: string,
+): CardTiming | null {
+  const exactSeconds =
+    typeof options.durationSeconds === "number" && Number.isFinite(options.durationSeconds) && options.durationSeconds >= 60
+      ? options.durationSeconds
+      : null;
+  const fallbackMinutes = parseRuntimeMinutes(options.fallbackRuntime);
+  const totalSeconds = exactSeconds ?? (fallbackMinutes ? fallbackMinutes * 60 : null);
+  if (!totalSeconds || totalSeconds < 60) return null;
+
+  if (options.completed) {
+    const length = formatMovieLength(Math.round(totalSeconds / 60));
+    const primary = exactSeconds ? length : `~${length}`;
+    return {
+      primary,
+      label: primary,
+      ariaLabel: exactSeconds ? length : `About ${length}`,
+    };
+  }
+
+  const pos =
+    typeof options.positionSeconds === "number" && Number.isFinite(options.positionSeconds)
+      ? options.positionSeconds
+      : 0;
+  if (pos >= 30 && totalSeconds - pos >= 60) {
+    const remainingMinutes = Math.max(1, Math.round((totalSeconds - pos) / 60));
+    const remaining = formatMovieLength(remainingMinutes);
+    const finish = formatFinishClock(nowMs + remainingMinutes * 60_000, locale);
+    const primary = `${remaining} left`;
+    return {
+      primary,
+      finish,
+      label: `${primary} (${finish})`,
+      ariaLabel: `${remaining} left, finishes at ${finish}`,
+    };
+  }
+
+  const minutes = Math.max(1, Math.round(totalSeconds / 60));
+  const length = formatMovieLength(minutes);
+  const finish = formatFinishClock(nowMs + minutes * 60_000, locale);
+  const primary = exactSeconds ? length : `~${length}`;
+  return {
+    primary,
+    finish,
+    label: `${primary} (${finish})`,
+    ariaLabel: `${exactSeconds ? length : `About ${length}`}, finishes at ${finish}`,
+  };
+}
