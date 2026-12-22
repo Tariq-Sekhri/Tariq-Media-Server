@@ -9,7 +9,7 @@ use std::{
 
 use super::AppState;
 
-const DEFAULT_BUDGET: u64 = 96 * 1024 * 1024 * 1024;
+const DEFAULT_BUDGET: u64 = 20 * 1024 * 1024 * 1024;
 const GRACE: Duration = Duration::from_hours(2);
 const INTERVAL: Duration = Duration::from_mins(30);
 const RETIRED_PREFIX: &str = ".retired-hls-";

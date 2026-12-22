@@ -32,13 +32,17 @@ function Test-TmsRelatedProcess {
     if ($BackendLog -and $commandLine -like "*$BackendLog*") {
         return $true
     }
-    if ($commandLine -like "*$ProjectRoot*") {
+    # An editor, terminal or coding agent opened on this folder also names it.
+    # Only the programs TMS itself starts may be stopped.
+    if ($commandLine -like "*$ProjectRoot*" -and $Process.Name -in @(
+            'node.exe', 'cargo.exe', 'rustc.exe', 'powershell.exe', 'wscript.exe', 'cmd.exe'
+        ) -and $commandLine -match '(?i)(vinext|npm(-cli\.js|\.cmd)?["'']?\s+run\s|serve-production-frontend\.mjs|backend[\\/]Cargo\.toml|[\\/]scripts[\\/][\w-]+\.(ps1|vbs)|backend[\\/]target)') {
         return $true
     }
     if ($Process.Name -ieq 'powershell.exe' -and $commandLine -like '*backend-dev.ps1*') {
         return $true
     }
-    if ($Process.Name -ieq 'cargo-watch.exe') {
+    if ($Process.Name -ieq 'cargo-watch.exe' -and [string]$Process.CommandLine -like "*$ProjectRoot*") {
         return $true
     }
 
@@ -64,7 +68,7 @@ function Test-TmsBackendProcess {
     if ($Process.Name -ieq 'tms-server.exe') {
         return $true
     }
-    if ($Process.Name -ieq 'cargo-watch.exe') {
+    if ($Process.Name -ieq 'cargo-watch.exe' -and [string]$Process.CommandLine -like "*$ProjectRoot*") {
         return $true
     }
 

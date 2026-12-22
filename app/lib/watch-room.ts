@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useState, useSyncExternalStore } from "react";
-import { authFetch, getDeviceIdentity, getSessionToken, getSessionUser } from "./auth";
+import { authFetch, getDeviceIdentity, getSessionToken, sessionCookieMatches, getSessionUser } from "./auth";
 import { API_BASE } from "./media";
 import { playbackPreferencesFromState, type PlaybackPreferences } from "./playback";
 
@@ -161,7 +161,10 @@ function ensureStarted() {
 
 const socketUrl = (roomId: string) => {
   const protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-  const params = new URLSearchParams({ room: roomId, token: getSessionToken(), device: getDeviceIdentity().device_name });
+  const params = new URLSearchParams({ room: roomId, device: getDeviceIdentity().device_name });
+  // The session never expires, so keep it out of URLs unless cookies are blocked.
+  const token = getSessionToken();
+  if (!sessionCookieMatches(token)) params.set("token", token);
   return `${protocol}//${window.location.host}${API_BASE}/api/watch-rooms/socket?${params}`;
 };
 

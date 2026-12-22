@@ -25,7 +25,7 @@ test('direct video buffering has a byte budget and excludes offline or unknown f
 // Exercise the production slot: a silent preload must never trigger playback,
 // progress writes, or visible loading state before it is selected.
 function videoSlot() {
-  const file = 'app/watch/page.tsx';
+  const file = 'app/watch/QueueParts.tsx';
   const source = fs.readFileSync(file, 'utf8');
   const ast = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   const declaration = ast.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === 'QueueVideoSlot');

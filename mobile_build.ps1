@@ -21,8 +21,6 @@ Write-Host ''
 Write-Host 'Release signing key:'
 Write-Host "  Keystore file: $($keystore.StoreFile)"
 Write-Host "  Key alias:     $($keystore.KeyAlias)"
-Write-Host "  Store password: $($keystore.StorePassword)"
-Write-Host "  Key password:   $($keystore.KeyPassword)"
 Write-Host ''
 
 if ($serverUrl) {

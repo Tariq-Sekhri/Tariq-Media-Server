@@ -8,6 +8,7 @@ import React, {
   useState,
 } from "react";
 import { copyNoteImage, noteHtmlWithoutImageSelection, noteImageForCopy, selectNoteImage } from "./lib/copy-note-image";
+import { sanitizeNoteHtml } from "./lib/sanitize-note-html";
 import "./notes-image-selection.css";
 import { useBackLayer } from "./lib/back-layers";
 
@@ -88,7 +89,7 @@ export default function RichTextEditor({
     if (!editorRef.current) return;
     if (editorRef.current.innerHTML !== html) {
       isUpdatingFromPropRef.current = true;
-      editorRef.current.innerHTML = html;
+      editorRef.current.innerHTML = sanitizeNoteHtml(html);
       setSelectedImage(null);
       isUpdatingFromPropRef.current = false;
       updateStats();

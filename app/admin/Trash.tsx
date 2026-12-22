@@ -5,8 +5,8 @@ import AdminLoading from "./AdminLoading";
 import { useAppConfirm } from "../AppConfirmProvider";
 import { authFetch } from "../lib/auth";
 import { API_BASE, formatBytes } from "../lib/media";
+import type { TrashEntry } from "../lib/types";
 
-type TrashEntry = { id: string; original_path: string; stored_name: string; name: string; kind: "file" | "folder"; size: number; deleted_at: number };
 
 export default function AdminTrash() {
   const appConfirm = useAppConfirm();

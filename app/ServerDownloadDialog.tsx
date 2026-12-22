@@ -5,6 +5,7 @@ import MagnetDownloader from "./MagnetDownloader";
 import TagInput from "./TagInput";
 import { authFetch } from "./lib/auth";
 import { API_BASE } from "./lib/media";
+import type { Playlist } from "./lib/types";
 
 export type YtDlpJob = {
   id: string;
@@ -22,6 +23,7 @@ export type YtDlpJob = {
   current_item: string | null;
   status: string;
   error: string | null;
+  favorite?: boolean;
   user_name?: string;
   process_pid?: number | null;
   created_at?: number;
@@ -55,11 +57,6 @@ type Inspection = {
 
 type Destination = { path: string; contentType: "mixed" | "movies_tv" | "music" | "files" };
 
-type Playlist = {
-  id: string;
-  name: string;
-  paths: string[];
-};
 
 const formatBytes = (bytes: number | null, approx = false) => {
   if (bytes === null) return "Unknown";
@@ -102,6 +99,7 @@ export default function ServerDownloadDialog({
   const [refreshingCookies, setRefreshingCookies] = useState(false);
   const [error, setError] = useState("");
   const [downloadTags, setDownloadTags] = useState<string[]>([]);
+  const [favorite, setFavorite] = useState(false);
   const [putInFolder, setPutInFolder] = useState(false);
   const [folderMode, setFolderMode] = useState<"new" | "existing">("new");
   const [newFolderName, setNewFolderName] = useState("");
@@ -278,6 +276,7 @@ export default function ServerDownloadDialog({
         destination_path: selectedDestination,
         mode,
         tags: downloadTags,
+        favorite,
       };
       if (putInFolder) {
         if (folderMode === "new") {
@@ -393,6 +392,14 @@ export default function ServerDownloadDialog({
                 <TagInput value={downloadTags} onChange={setDownloadTags} allTags={allTags} />
                 <small>These tags will be applied to every downloaded file.</small>
               </div>
+              <label className="field server-download-checkbox">
+                <input
+                  type="checkbox"
+                  checked={favorite}
+                  onChange={(event) => setFavorite(event.target.checked)}
+                />
+                <span>Add to favorites</span>
+              </label>
               <label className="field server-download-checkbox">
                 <input
                   type="checkbox"

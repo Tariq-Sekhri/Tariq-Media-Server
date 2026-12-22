@@ -1,7 +1,6 @@
 "use client";
 import { closeTopBackLayer, useBackLayer } from "../lib/back-layers";
-
-import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type CSSProperties, type VideoHTMLAttributes, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useRef, useState, type CSSProperties, type MouseEvent as ReactMouseEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { playsAlongside } from "../lib/library-playback";
 import Hls from "hls.js";
@@ -29,77 +28,24 @@ import { NavigationBar } from "@capgo/capacitor-navigation-bar";
 import { resolveOfflineFileUrl } from "../lib/offline";
 import { endingSkipAdvancesEpisode } from "../lib/skip-action";
 import { restorePlaybackSession as restoreSharedPlaybackSession, setPlaybackSession as setSharedPlaybackSession, startPlaybackSession as startSharedPlaybackSession, type PlaybackSession, selectPlaybackItem, playbackReturnUrl } from "../lib/playback-session";
-import { loadPlaybackQueue, queueSourceForItem, readQueueSource, writeQueueSource, type QueueSource } from "../lib/playback-queue";
+import { loadPlaybackQueue, queueSourceForItem } from "../lib/playback-queue";
 import { closeWatch as closeSharedWatch, expandWatch as expandSharedWatch, leaveWatch as leaveSharedWatch, minimizeWatch as minimizeSharedWatch, replaceWatchLocation as replaceSharedWatchLocation, setWatchBackHandler as setSharedWatchBackHandler, useWatchMode, watchLocationSearch as sharedWatchLocationSearch, updateCompanionWatch, closeCompanionWatch, minimizeCompanionWatch, expandCompanionWatch, navigateApp, type WatchInstance } from "../lib/app-shell";
 import { createWatchRoom, followRoomUrl, roomWatchUrl, sendWatchRoomCommand, useWatchRoom, watchRoomStartFor, WATCH_ROOMS_CHANGED_EVENT, type WatchRoomMedia } from "../lib/watch-room";
 import { useWatchRoomSync } from "../lib/use-watch-room-sync";
 import { WatchTogetherPlayerButton } from "../WatchTogether";
-
-type WatchDetails = { queueSource?: QueueSource; src: string; sourcePath?: string; offline?: boolean; offlineBundleId?: string; offlineFileId?: string; name: string; size: string; folder: string; series?: string; imdbId?: string; season?: number; episode?: number; customQueue: boolean; queueLabel?: string; queueFolder?: string; queueSort?: string; queueDirection?: string; queueShuffle: boolean; queueShuffleSeed?: string; startAt: number; playIntent: boolean; playAttemptId?: string; playAttemptStartedAt?: number; kind: string; moviesTv: boolean; catalogKind?: "movie" | "series" | "episode" };
-type SubtitleTrack = { label: string; language: string; url: string; mode?: "burn_in" | "preparing"; stream_index?: number; progress?: number };
-type SubtitleTextStatus = { ready: number[]; complete: boolean; failed: boolean; progress: number };
-type AudioTrack = { stream_index: number; label: string; language: string; is_default: boolean };
-type CaptionCue = { start: number; end: number; text: string };
-type CaptionStatus = { state: "idle" | "loading" | "ready" | "error"; label: string };
-type CaptionSource = "off" | "local" | "local_pgs" | "remote";
-type CaptionSelection = { source: CaptionSource; track_label?: string };
-type PlaybackState = { position: number; duration: number; updated: number; completed?: boolean };
-type UserState = {
-  favorites: string[];
-  playback: Record<string, PlaybackState>;
-  last_accessed?: Record<string, number>;
-  tags?: Record<string, string[]>;
-  tag_catalog?: Record<string, { name: string; created_at: number; updated_at?: number }>;
-  playlists?: Record<string, { id: string; name: string; paths: string[]; created_at: number; updated_at?: number }>;
-  playback_preferences?: PlaybackPreferences;
-  caption_selections?: Record<string, CaptionSelection>;
-};
-type StoredPlaybackQueue = {
-  paths: string[];
-  createdAt: number;
-  offlineEntries?: {
-    path: string;
-    bundleId: string;
-    fileId: string;
-    name: string;
-    size: string;
-    kind: string;
-    parent?: string;
-  }[];
-};
-type StoredQueueOrder = { scope: string; paths: string[]; createdAt: number };
-type SkipSegmentDecision = { kind: "intro" | "recap" | "credits" | "preview"; start: number; end: number; confidence: number; agreement: number; providers: string[]; reason: string; auto_skip_safe: boolean };
-type SkipSegmentEvidence = { kind: string; start: number; end: number; provider_confidence?: number; submission_count?: number; label?: string };
-type SkipProviderEvidence = { provider: string; status: string; latency_ms: number; segments: SkipSegmentEvidence[]; error?: string; raw?: unknown };
-type SkipSegmentsResponse = {
-  identity: { video_path: string; imdb_id: string; season?: number; episode?: number; duration: number; file_size: number; modified_at: number };
-  providers: SkipProviderEvidence[];
-  segments: SkipSegmentDecision[];
-  fetched_at: number;
-  cache_status: string;
-};
-type EpisodeMetadata = { name?: string; title?: string; season: number; episode: number; thumbnail?: string };
-type TitleMetadata = { id?: string; name: string; videos?: EpisodeMetadata[] };
+import { type MediaShadowHost, QueueDurationProbe, QueueItemMain, QueueVideoSlot, WATCH_VIDEO_ENGINE_STYLES, getMediaShadowRoot } from "./QueueParts";
+import { captionSelectionKey, captionSource, parseVtt, subtitleSource } from "./captions";
+import { browseReturnUrl, detailsMediaPath, episodeIdentity, fileLabel, movieTitleCandidate, paramsForItem, parseWatchDetails, pathLeaf, sendPlaybackActivity, watchDetailsFromItem } from "./details";
+import type { AudioTrack, CaptionCue, CaptionSelection, CaptionStatus, SkipSegmentDecision, SkipSegmentsResponse, StoredPlaybackQueue, StoredQueueOrder, SubtitleTextStatus, SubtitleTrack, TitleMetadata, UserState, WatchDetails } from "./types";
+import type { WatchProgress } from "../lib/watch-progress";
 
 const PLAYBACK_QUEUE_KEY = "tms:playback-queue:v1";
 const LEGACY_PLAYBACK_QUEUE_KEY = "framebox:playback-queue:v1";
 const PLAYBACK_QUEUE_ORDER_KEY = "tms:playback-queue-order:v1";
 const TAB_TITLE_SUFFIX = "TMS - Tariq's Media Server";
-
 const isPhoneLayout = () => typeof window !== "undefined"
   && window.matchMedia("(max-width: 820px), (hover: none) and (pointer: coarse) and (orientation: landscape)").matches;
-
 const controlsHideDelay = () => isPhoneLayout() ? 5_000 : 1_500;
-
-const captionSelectionKey = (details: WatchDetails) => {
-  if (details.series?.trim()) return `series:${details.series.trim().toLocaleLowerCase()}`;
-  // Metadata enrichment can replace a provisional IMDb ID after this page
-  // has loaded. The media folder does not change during that lookup, so it
-  // keeps a user's source choice stable across refreshes.
-  if (details.folder.trim()) return `folder:${details.folder.trim().toLocaleLowerCase()}`;
-  return `imdb:${details.imdbId?.trim().toLocaleLowerCase() ?? details.src}`;
-};
-
 // Prefer the stable series path so every episode shares one choice. IMDb is a
 // useful fallback for catalog entries where a series path is not available.
 const autoSkipShowKey = (details: WatchDetails) => {
@@ -108,24 +54,13 @@ const autoSkipShowKey = (details: WatchDetails) => {
   if (details.folder.trim()) return `folder:${details.folder.trim().toLocaleLowerCase()}`;
   return null;
 };
-
 const autoSkipEnabledFor = (details: WatchDetails | null, preferences: PlaybackPreferences) => {
   const key = details && autoSkipShowKey(details);
   return key ? preferences.auto_skip_by_show[key] ?? preferences.auto_skip_enabled : preferences.auto_skip_enabled;
 };
-
-const captionSource = (track: SubtitleTrack): Exclude<CaptionSource, "off"> => {
-  if (track.mode === "burn_in") return "local_pgs";
-  if (track.url.startsWith("/api/remote-subtitle")) return "remote";
-  return "local";
-};
-
-
 const PLAYBACK_SPEED_MIN = 0.25;
 const PLAYBACK_SPEED_MAX = 16;
 const PLAYBACK_SPEED_STEP = 0.25;
-const WATCH_VIDEO_ENGINE_STYLES = ":host{position:absolute;width:1px;height:1px;overflow:hidden;opacity:0;pointer-events:none;left:-9999px;top:0}video{width:1px;height:1px}video::-webkit-media-controls{display:none!important}";
-
 const paintVideoSurface = (video: HTMLVideoElement, canvas: HTMLCanvasElement) => {
   const surface = canvas.parentElement;
   if (!surface || video.readyState < 2 || !video.videoWidth || !video.videoHeight) return;
@@ -150,33 +85,6 @@ const paintVideoSurface = (video: HTMLVideoElement, canvas: HTMLCanvasElement) =
   context.fillRect(0, 0, pixelWidth, pixelHeight);
   context.drawImage(video, offsetX, offsetY, drawWidth, drawHeight);
 };
-
-const pathLeaf = (value: string | undefined) => {
-  const parts = (value ?? "").split("/").filter(Boolean);
-  return parts[parts.length - 1] ?? "";
-};
-
-const fileLabel = (value: string) => value
-  .replace(/\.[^/.]+$/, "")
-  .replace(/[._]+/g, " ")
-  .replace(/\s+/g, " ")
-  .trim();
-
-const episodeIdentity = (details: WatchDetails) => {
-  const parsed = episodeNumbers(`${details.folder}/${details.name}`);
-  const season = Number.isFinite(details.season) && (details.season ?? 0) > 0 ? details.season : parsed?.season;
-  const episode = Number.isFinite(details.episode) && (details.episode ?? 0) > 0 ? details.episode : parsed?.episode;
-  if (!season || !episode) return undefined;
-  return { season, episode, code: `S${String(season).padStart(2, "0")}E${String(episode).padStart(2, "0")}` };
-};
-
-const movieTitleCandidate = (details: WatchDetails) => {
-  const folderName = pathLeaf(details.folder);
-  return folderName && !/^(?:movies?|media|videos?|downloads?)$/i.test(folderName)
-    ? fileLabel(folderName)
-    : fileLabel(details.name);
-};
-
 // `crypto.randomUUID()` is only exposed in secure browser contexts. Remote
 // viewers can load TMS over plain HTTP, so keep transcode session cleanup
 // working there too.
@@ -189,32 +97,13 @@ const createTranscodeSessionId = () => {
   }
   return `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
 };
-
 const timeIsBuffered = (video: HTMLVideoElement, time: number) => {
   for (let index = 0; index < video.buffered.length; index += 1) {
     if (time >= video.buffered.start(index) - 0.25 && time <= video.buffered.end(index) + 0.25) return true;
   }
   return false;
 };
-
 const skipKindLabel = (kind: string) => kind === "credits" ? "Credits" : kind.charAt(0).toUpperCase() + kind.slice(1);
-
-const cueTime = (value: string) => value.trim().split(":").reduce((total, part) => total * 60 + Number(part), 0);
-const parseVtt = (source: string): CaptionCue[] => source.replace(/\r/g, "").split(/\n\n+/).flatMap((block) => {
-  const lines = block.trim().split("\n");
-  const timingIndex = lines.findIndex((line) => line.includes(" --> "));
-  if (timingIndex < 0) return [];
-  const [start, endPart] = lines[timingIndex].split(" --> ");
-  return [{ start: cueTime(start), end: cueTime(endPart.split(" ")[0]), text: lines.slice(timingIndex + 1).join("\n").replace(/<[^>]+>/g, "") }];
-});
-
-const subtitleSource = (track: SubtitleTrack) => {
-  if (track.mode === "burn_in") return "Local";
-  if (track.url.startsWith("/api/remote-subtitle")) return "Remote";
-  if (track.url.startsWith("/api/embedded-subtitle")) return "Embedded";
-  return "Local";
-};
-
 const seededQueueRank = (seed: string, value: string) => {
   let hash = 2_166_136_261;
   for (const character of `${seed}\0${value}`) {
@@ -223,261 +112,6 @@ const seededQueueRank = (seed: string, value: string) => {
   }
   return hash >>> 0;
 };
-
-type MediaShadowHost = HTMLDivElement & { __tmsMediaShadowRoot?: ShadowRoot };
-
-function getMediaShadowRoot(host: MediaShadowHost) {
-  // Keep the media element out of the page layout, but leave the root open so
-  // React Strict Mode and Vite hot reload can recover it after effect cleanup.
-  // A closed root is permanently undiscoverable once the ref is cleared.
-  host.__tmsMediaShadowRoot ||= host.shadowRoot || host.attachShadow({ mode: "open" });
-  return host.__tmsMediaShadowRoot;
-}
-
-function ShadowMediaProbe({ tag, src, onLoadedMetadata }: { tag: "video" | "audio"; src: string; onLoadedMetadata: (duration: number) => void }) {
-  const hostRef = useRef<MediaShadowHost>(null);
-  const onLoadedMetadataRef = useRef(onLoadedMetadata);
-  onLoadedMetadataRef.current = onLoadedMetadata;
-
-  useLayoutEffect(() => {
-    const host = hostRef.current;
-    if (!host) return;
-    const shadow = getMediaShadowRoot(host);
-    const media = document.createElement(tag);
-    media.preload = "metadata";
-    media.src = src;
-    const handleLoaded = () => {
-      if (Number.isFinite(media.duration) && media.duration > 0) onLoadedMetadataRef.current(media.duration);
-    };
-    media.addEventListener("loadedmetadata", handleLoaded, { once: true });
-    shadow.appendChild(media);
-    return () => {
-      media.removeEventListener("loadedmetadata", handleLoaded);
-      media.removeAttribute("src");
-      media.load();
-      media.remove();
-    };
-  }, [tag, src]);
-
-  return <div ref={hostRef} />;
-}
-
-function QueueDurationProbe({ item, skip, onDuration }: { item: MediaItem; skip?: boolean; onDuration: (path: string, duration: number) => void }) {
-  if (skip || !item.src || !item.path || item.duration || item.kind === "image") return null;
-  const handleLoadedMetadata = (mediaDuration: number) => {
-    if (Number.isFinite(mediaDuration) && mediaDuration > 0) onDuration(item.path!, mediaDuration);
-  };
-  return <ShadowMediaProbe tag={item.kind === "audio" ? "audio" : "video"} src={item.src} onLoadedMetadata={handleLoadedMetadata} />;
-}
-
-function QueueVideoSlot({ active, mediaRef, ...props }: VideoHTMLAttributes<HTMLVideoElement> & { active: boolean; mediaRef: (video: HTMLVideoElement | null) => void }) {
-  const ref = useRef<HTMLVideoElement | null>(null);
-  useEffect(() => {
-    const video = ref.current;
-    if (video && !active && !props.src) {
-      video.pause();
-      video.removeAttribute("src");
-      video.load();
-    }
-  }, [active, props.src]);
-  useEffect(() => {
-    // Capture now: React clears the ref before this cleanup runs on unmount.
-    const video = ref.current;
-    return () => {
-      if (video) { video.pause(); video.removeAttribute("src"); video.load(); releaseMediaVolume(video); }
-    };
-  }, []);
-  const bind = (video: HTMLVideoElement | null) => { ref.current = video; mediaRef(video); };
-  // Standby events must never affect the visible player's time, saved progress,
-  // playing state, or telemetry. Its source stays identical when promoted.
-  return active ? <video {...props} ref={bind} />
-    : <video ref={bind} src={props.src} preload={props.src ? "auto" : "none"} muted playsInline />;
-}
-
-function QueueItemMain({ name, active, lengthLabel, onSelect }: { name: string; active: boolean; lengthLabel: string; onSelect: () => void }) {
-  const nameRef = useRef<HTMLSpanElement>(null);
-  const [tooltip, setTooltip] = useState<{ x: number; y: number } | null>(null);
-
-  const updateTooltip = (clientX: number, clientY: number) => {
-    const element = nameRef.current;
-    if (!element || element.scrollWidth <= element.clientWidth + 0.5) {
-      setTooltip(null);
-      return;
-    }
-    setTooltip({ x: clientX, y: clientY });
-  };
-
-  return <>
-    <button type="button" className="watch-queue-item-main" role="menuitem" aria-current={active ? "true" : undefined} onClick={onSelect} onMouseEnter={(event) => updateTooltip(event.clientX, event.clientY)} onMouseMove={(event) => updateTooltip(event.clientX, event.clientY)} onMouseLeave={() => setTooltip(null)}>
-      <span ref={nameRef} className="watch-queue-item-name">{name}</span>
-      <span className={`watch-queue-item-duration${lengthLabel === "…" ? " pending" : ""}`}>{lengthLabel}</span>
-    </button>
-    {tooltip && typeof document !== "undefined" ? createPortal(<span className="watch-queue-item-tooltip" role="tooltip" style={{ left: tooltip.x, top: tooltip.y }}>{name}</span>, document.body) : null}
-  </>;
-}
-
-const parseWatchDetails = (search: string): WatchDetails | null => {
-  if (typeof window === "undefined") return null;
-  const params = new URLSearchParams(search);
-  const offlineBundleId = params.get("offlineBundle") ?? undefined;
-  const offlineFileId = params.get("offlineFile") ?? undefined;
-  const offline = Boolean(offlineBundleId && offlineFileId);
-  const src = params.get("src") ?? (offline ? `offline:${offlineBundleId}:${offlineFileId}` : null);
-  if (!src || (!offline && !src.startsWith(`${API_BASE}/media/`))) return null;
-  const suppliedSeries = params.get("series") ?? undefined;
-  const series = suppliedSeries?.match(/(?:^|\/)(?:Season[ ._-]*0*\d{1,3}|Specials?)$/i)
-    ? suppliedSeries.slice(0, suppliedSeries.lastIndexOf("/"))
-    : suppliedSeries;
-  return {
-    src,
-    sourcePath: params.get("path") ?? undefined,
-    offline,
-    offlineBundleId,
-    offlineFileId,
-    name: params.get("name") ?? "Video",
-    size: params.get("size") ?? "",
-    folder: params.get("folder") ?? "My library",
-    series,
-    imdbId: params.get("imdb") ?? undefined,
-    season: params.has("season") ? Number(params.get("season")) : undefined,
-    episode: params.has("episode") ? Number(params.get("episode")) : undefined,
-    queueSource: readQueueSource(params),
-    customQueue: params.get("queue") === "custom",
-    queueLabel: params.get("queueLabel") ?? undefined,
-    queueFolder: params.get("queueFolder") ?? undefined,
-    queueSort: params.get("queueSort") ?? undefined,
-    queueDirection: params.get("queueDirection") ?? undefined,
-    queueShuffle: params.get("queueShuffle") === "1",
-    queueShuffleSeed: params.get("queueShuffleSeed") ?? undefined,
-    startAt: Number(params.get("start") ?? 0) || 0,
-    playIntent: params.get("play") === "1",
-    playAttemptId: params.get("playAttempt") ?? (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
-      ? crypto.randomUUID()
-      : `${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`),
-    playAttemptStartedAt: Number(params.get("playStartedAt") ?? 0) || Date.now(),
-    kind: params.get("kind") ?? "video",
-    moviesTv: params.get("catalog") === "movies_tv",
-    catalogKind: params.get("catalogKind") === "movie" || params.get("catalogKind") === "series" || params.get("catalogKind") === "episode"
-      ? params.get("catalogKind") as "movie" | "series" | "episode"
-      : undefined,
-  };
-};
-
-const detailsMediaPath = (details: WatchDetails) => details.sourcePath
-  ?? (details.src.startsWith(`${API_BASE}/media/`) ? decodeURIComponent(details.src.slice(`${API_BASE}/media/`.length)) : "");
-
-const browseReturnUrl = (details: WatchDetails | null, search: string) => {
-  if (typeof window === "undefined") return "/";
-  const explicit = new URLSearchParams(search).get("return");
-  // Only accept an in-app browse route. A Watch URL may be opened directly,
-  // so it must never turn the Back button into an external redirect.
-  if (explicit?.startsWith("/") && !explicit.startsWith("//") && !explicit.startsWith("/watch")) return explicit;
-  if (!details) return "/";
-  const libraryRoot = details.folder.split("/").filter(Boolean)[0];
-  // Catalog titles should return to their library's Movies & Shows top level;
-  // ordinary media returns to the folder containing the actual file.
-  const folder = details.moviesTv ? libraryRoot : details.folder;
-  return folder ? `/?${new URLSearchParams({ folder })}` : "/";
-};
-
-const paramsForItem = (item: MediaItem, base: WatchDetails, search: string) => {
-  const params = new URLSearchParams({ name: item.name, size: item.size, folder: item.parent ?? base.folder, kind: item.kind });
-  if (typeof window !== "undefined") {
-    const sessionId = new URLSearchParams(search).get("playbackSession");
-    if (sessionId) params.set("playbackSession", sessionId);
-  }
-  if (item.offline?.bundleId && item.offline.fileId) {
-    params.set("offlineBundle", item.offline.bundleId);
-    params.set("offlineFile", item.offline.fileId);
-  } else if (item.src) {
-    params.set("src", item.src);
-  }
-  if (item.path) params.set("path", item.path);
-  if (base.series) params.set("series", base.series);
-  if (base.imdbId && (!base.series || item.path?.startsWith(`${base.series}/`))) {
-    params.set("imdb", base.imdbId);
-    if (base.series) {
-      const episode = episodeNumbers(`${item.parent ?? ""}/${item.name}`);
-      if (episode) {
-        params.set("season", String(episode.season));
-        params.set("episode", String(episode.episode));
-      }
-    }
-  }
-  if (base.queueSource) {
-    writeQueueSource(params, base.queueSource);
-    if (base.queueLabel) params.set("queueLabel", base.queueLabel);
-  }
-  if (base.customQueue) {
-    params.set("queue", "custom");
-    if (base.queueLabel) params.set("queueLabel", base.queueLabel);
-  }
-  if (base.queueFolder && !isMovieWatch(base)) {
-    params.set("queueFolder", base.queueFolder);
-    if (base.queueSort) params.set("queueSort", base.queueSort);
-    if (base.queueDirection) params.set("queueDirection", base.queueDirection);
-    if (base.queueShuffle) params.set("queueShuffle", "1");
-    if (base.queueShuffleSeed) params.set("queueShuffleSeed", base.queueShuffleSeed);
-    if (base.queueLabel) params.set("queueLabel", base.queueLabel);
-  }
-  if (base.moviesTv) params.set("catalog", "movies_tv");
-  if (base.catalogKind) params.set("catalogKind", base.catalogKind);
-  if (base.playIntent) params.set("play", "1");
-  if (base.playAttemptId) params.set("playAttempt", base.playAttemptId);
-  if (base.playAttemptStartedAt) params.set("playStartedAt", String(base.playAttemptStartedAt));
-  if (!base.queueSource && typeof window !== "undefined") {
-    const returnTo = new URLSearchParams(search).get("return");
-    if (returnTo?.startsWith("/") && !returnTo.startsWith("//") && !returnTo.startsWith("/watch")) params.set("return", returnTo);
-  }
-  return params;
-};
-
-const watchDetailsFromItem = (item: MediaItem, base: WatchDetails): WatchDetails => {
-  const next: WatchDetails = {
-    ...base,
-    queueSource: base.queueSource ? queueSourceForItem(base.queueSource, item) : undefined,
-    src: item.src!,
-    sourcePath: item.path,
-    offline: Boolean(item.offline?.bundleId && item.offline.fileId),
-    offlineBundleId: item.offline?.bundleId,
-    offlineFileId: item.offline?.fileId,
-    name: item.name,
-    size: item.size,
-    folder: item.parent ?? base.folder,
-    startAt: 0,
-    kind: item.kind,
-    catalogKind: item.catalogKind,
-    series: base.series && item.path?.startsWith(`${base.series}/`) ? base.series : undefined,
-    imdbId: (base.series ? item.path?.startsWith(`${base.series}/`) : item.parent === base.folder) ? base.imdbId : undefined,
-    season: undefined,
-    episode: undefined,
-  };
-  if (base.series && item.path?.startsWith(`${base.series}/`)) {
-    const episode = episodeNumbers(`${item.parent ?? ""}/${item.name}`);
-    if (episode) {
-      next.season = episode.season;
-      next.episode = episode.episode;
-    }
-  }
-  return next;
-};
-
-const sendPlaybackActivity = (details: WatchDetails, event: "started" | "resumed" | "paused" | "stopped" | "completed", position: number, duration: number) => {
-  if (!Number.isFinite(position) || !Number.isFinite(duration) || duration <= 0) return;
-  const path = detailsMediaPath(details);
-  const completed = event === "completed" || (isShowWatch(details) && episodeFinished({ position, duration, updated: 0 }));
-  const progress = { position: Math.max(0, position), duration, updated: Math.floor(Date.now() / 1000), completed };
-  writeLocalWatchProgress(getSessionUser()?.id, path, progress);
-  if (savesWatchProgress(path)) updateSnapshotPlayback(path, progress);
-  if (details.offline) return;
-  void authFetch(`${API_BASE}/api/activity`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ save_progress: savesWatchProgress(path), event: completed ? "completed" : event, media_name: details.name, path, position: Math.max(0, position), duration: Math.max(0, duration) }),
-    keepalive: true,
-  }).catch(() => undefined);
-};
-
 export default function WatchPage({ companionInstance, foregroundMedia = false }: { companionInstance?: WatchInstance; foregroundMedia?: boolean } = {}) {
   const sharedMode = useWatchMode();
   const watchMode = companionInstance?.mode ?? sharedMode;
@@ -550,7 +184,13 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
     downloads: [] as { bytes: number; ms: number; ttfb_ms: number }[],
     stalls: [] as { position: number; duration_ms: number; started_at: number }[],
     stallPosition: 0,
+    // Recent media element events, sent with each diagnostics report so a
+    // stall can be traced to what the browser and the player did before it.
+    events: [] as { at: number; event: string; position: number; ready_state: number; network_state: number; buffer_ahead_s: number; detail?: string }[],
   });
+  // Set immediately before the player pauses the element itself; any other
+  // pause comes from the browser or the operating system.
+  const pauseReasonRef = useRef("");
   const flushPlaybackQuality = useCallback(() => {
     const session = playbackQualityRef.current;
     if (session.stallStartedAt) {
@@ -688,7 +328,7 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
   const [favorite, setFavorite] = useState(false);
   const [organizeOpen, setOrganizeOpen] = useState(false);
   const [organizeActive, setOrganizeActive] = useState(false);
-  const [savedPlayback, setSavedPlayback] = useState<PlaybackState | null | undefined>(undefined);
+  const [savedPlayback, setSavedPlayback] = useState<WatchProgress | null | undefined>(undefined);
   const [savedPlaybackLoaded, setSavedPlaybackLoaded] = useState(false);
   const [metadataLoaded, setMetadataLoaded] = useState(false);
   const [skipData, setSkipData] = useState<SkipSegmentsResponse | null>(null);
@@ -2272,6 +1912,7 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
     const video = backgroundAudioRef.current ?? videoRef.current;
     if (!video) return;
     shouldPlayRef.current = false;
+    pauseReasonRef.current = "user";
     video.pause();
   };
   const togglePlayback = () => {
@@ -2472,25 +2113,56 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
     session.lastTickAt = now;
   };
 
+  const bufferAheadOf = (video: HTMLMediaElement) => {
+    const position = video.currentTime;
+    for (let index = 0; index < video.buffered.length; index++) {
+      if (video.buffered.start(index) <= position && position <= video.buffered.end(index)) return video.buffered.end(index) - position;
+    }
+    return 0;
+  };
+  const noteMediaEvent = (video: HTMLMediaElement | null, event: string, detail?: string) => {
+    const events = connectionRef.current.events;
+    events.push({
+      at: Date.now(),
+      event,
+      position: video ? Math.round((video.currentTime + streamOffsetRef.current) * 10) / 10 : -1,
+      ready_state: video?.readyState ?? -1,
+      network_state: video?.networkState ?? -1,
+      buffer_ahead_s: video ? Math.round(bufferAheadOf(video) * 10) / 10 : 0,
+      ...(detail ? { detail } : {}),
+    });
+    if (events.length > 40) events.splice(0, events.length - 40);
+  };
+  useEffect(() => {
+    const onVisibility = () => noteMediaEvent(videoRef.current, "visibility", document.visibilityState);
+    const onOnline = () => noteMediaEvent(videoRef.current, navigator.onLine ? "online" : "offline");
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOnline);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOnline);
+    };
+  }, []);
   const reportPlaybackConnection = useEffectEvent(() => {
     const video = videoRef.current;
-    if (!details || details.offline || details.kind !== "video" || !video || video.paused || video.ended) return;
+    // A stalled element can report paused after the player gives up; keep
+    // reporting while a stall is open so its state is still logged.
+    const stallOpen = Boolean(playbackQualityRef.current.stallStartedAt);
+    if (!details || details.offline || details.kind !== "video" || !video || video.ended || (video.paused && !stallOpen)) return;
     const connection = connectionRef.current;
     if (connection.source !== details.src) {
       connection.source = details.src;
       connection.session = createTranscodeSessionId();
     }
     const now = performance.now();
-    const position = video.currentTime;
     const hls = hlsRef.current;
     const level = hls?.levels[hls.currentLevel];
-    let bufferAhead = 0;
-    for (let index = 0; index < video.buffered.length; index++) {
-      if (video.buffered.start(index) <= position && position <= video.buffered.end(index)) {
-        bufferAhead = video.buffered.end(index) - position;
-        break;
-      }
-    }
+    const bufferAhead = bufferAheadOf(video);
+    const bufferedRanges = Array.from({ length: Math.min(video.buffered.length, 8) }, (_, index) =>
+      `${video.buffered.start(index).toFixed(1)}-${video.buffered.end(index).toFixed(1)}`).join(",");
+    const position = video.currentTime;
     const frames = video.getVideoPlaybackQuality?.();
     const body = {
       session: connection.session,
@@ -2503,7 +2175,7 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
       interval_ms: connection.lastReportAt ? now - connection.lastReportAt : 0,
       position: position + streamOffsetRef.current,
       duration: sourceDurationRef.current || duration || 0,
-      playing: true,
+      playing: !video.paused,
       buffer_ahead_s: bufferAhead,
       stalled_now: Boolean(playbackQualityRef.current.stallStartedAt),
       downloads: connection.downloads.splice(0),
@@ -2512,6 +2184,16 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
       total_frames: frames?.totalVideoFrames || 0,
       buffer_setting: playbackPreferences.buffer_gb ? `${playbackPreferences.buffer_gb} GB` : "browser",
       device_class: isPhoneLayout() ? "mobile" : "desktop",
+      playback_rate: video.playbackRate,
+      ready_state: video.readyState,
+      network_state: video.networkState,
+      element_paused: video.paused,
+      seeking: video.seeking,
+      visibility: document.visibilityState,
+      audio_only: audioOnlyRef.current,
+      buffered_ranges: bufferedRanges,
+      media_error: video.error?.code ?? null,
+      events: connection.events.splice(0),
     };
     connection.lastReportAt = now;
     void authFetch(`${API_BASE}/api/playback-diagnostics`, {
@@ -2607,6 +2289,7 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
       streamOffsetRef.current = offset;
     const streamUrl = `${API_BASE}${url}`;
     if (Hls.isSupported()) {
+        pauseReasonRef.current = "stream-switch";
         video.pause();
         video.removeAttribute("src");
         video.load();
@@ -3310,6 +2993,7 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
       hlsRef.current = null;
       qualityBusyRef.current = false;
       setQualityBusy(false);
+      pauseReasonRef.current = "queue-change";
       video.pause();
     }
     continueBackgroundAudioRef.current = continueBackgroundAudio;
@@ -3733,6 +3417,7 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
       shouldPlayRef.current = true;
       backgroundAudioHandoffAtRef.current = Date.now();
       watchBackgroundAudio(audio);
+      pauseReasonRef.current = "background-audio-handoff";
       video.pause();
       setPlaying(true);
       setMediaSessionSyncId((id) => id + 1);
@@ -4221,8 +3906,15 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
         loop={effectiveLoop}
         muted={muted}
         onLoadedMetadata={(event) => { setVideoLoadError(false); handleVideoMetadata(event.currentTarget); }}
-        onError={() => { setVideoLoadError(true); setLoadStalled(true); }}
+        onError={(event) => { noteMediaEvent(event.currentTarget, "error", `code=${event.currentTarget.error?.code ?? "?"} ${event.currentTarget.error?.message ?? ""}`.trim()); setVideoLoadError(true); setLoadStalled(true); }}
+        onSeeking={(event) => noteMediaEvent(event.currentTarget, "seeking")}
+        onSuspend={(event) => noteMediaEvent(event.currentTarget, "suspend")}
+        onAbort={(event) => noteMediaEvent(event.currentTarget, "abort")}
+        onEmptied={(event) => noteMediaEvent(event.currentTarget, "emptied")}
+        onLoadStart={(event) => noteMediaEvent(event.currentTarget, "loadstart")}
+        onRateChange={(event) => noteMediaEvent(event.currentTarget, "ratechange", String(event.currentTarget.playbackRate))}
         onPlay={(event) => {
+          noteMediaEvent(event.currentTarget, "play");
           resumeMediaVolume(event.currentTarget);
           shouldPlayRef.current = true;
           setPlaying(true);
@@ -4233,6 +3925,7 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
           reportPlayback(event.currentTarget.currentTime + streamOffsetRef.current > 2 ? "resumed" : "started", event.currentTarget);
         }}
         onPlaying={(event) => {
+          noteMediaEvent(event.currentTarget, "playing");
           finishLoadingTarget(event.currentTarget);
           const playbackSession = playbackQualityRef.current;
           if (!playbackSession.started && playbackSession.src) {
@@ -4261,6 +3954,8 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
           }
         }}
         onPause={(event) => {
+          noteMediaEvent(event.currentTarget, "pause", pauseReasonRef.current || "browser");
+          pauseReasonRef.current = "";
           if (audioOnlyRef.current) return;
           // Android can suspend the video before onStop starts its audio
           // handoff. This is not a user pause; keep the media session alive.
@@ -4276,6 +3971,7 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
           saveProgress(event.currentTarget);
         }}
         onCanPlay={(event) => {
+          noteMediaEvent(event.currentTarget, "canplay");
           finishLoadingTarget(event.currentTarget);
           // A play request can be aborted by the source swap. Retry only after
           // startup has applied the resume position and the final stream is ready.
@@ -4288,13 +3984,13 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
             videoLoadStartedRef.current = null;
           }
         }}
-        onSeeked={(event) => { const video = event.currentTarget; finishLoadingTarget(video); saveProgress(video); reportPlayback(video.paused ? "paused" : "resumed", video); }}
-        onWaiting={(event) => { markBuffering(event.currentTarget); notePlaybackStall(event.currentTarget); }}
-        onStalled={(event) => markBuffering(event.currentTarget)}
+        onSeeked={(event) => { const video = event.currentTarget; noteMediaEvent(video, "seeked"); finishLoadingTarget(video); saveProgress(video); reportPlayback(video.paused ? "paused" : "resumed", video); }}
+        onWaiting={(event) => { noteMediaEvent(event.currentTarget, "waiting"); markBuffering(event.currentTarget); notePlaybackStall(event.currentTarget); }}
+        onStalled={(event) => { noteMediaEvent(event.currentTarget, "stalled"); markBuffering(event.currentTarget); }}
         onVolumeChange={(event) => { setVolume(readMediaVolumePosition(event.currentTarget)); setMuted(event.currentTarget.muted); }}
         onProgress={(event) => updateBufferedRanges(event.currentTarget)}
         onTimeUpdate={(event) => { const video = event.currentTarget; tickPlaybackQuality(video); updateBufferedRanges(video); const absoluteTime = video.currentTime + streamOffsetRef.current; if (loadingTargetRef.current === null || Math.abs(absoluteTime - loadingTargetRef.current) <= 2) { finishLoadingTarget(video); setCurrentTime(absoluteTime); } if (Date.now() - lastSavedAt.current > 3000) { lastSavedAt.current = Date.now(); saveProgress(video); } if (Date.now() - lastRemoteSaveAt.current > 5000 && !video.paused && !video.seeking) { lastRemoteSaveAt.current = Date.now(); reportPlayback("resumed", video); } }}
-        onEnded={(event) => handlePlaybackEnded(event.currentTarget)}
+        onEnded={(event) => { noteMediaEvent(event.currentTarget, "ended"); handlePlaybackEnded(event.currentTarget); }}
       />), videoShadow)}
     </div>}
     <div className="watch-duration-probes" aria-hidden="true">

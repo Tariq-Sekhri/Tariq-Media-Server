@@ -4,7 +4,6 @@ import { useCallback, useEffect, useMemo, useRef, useState, type Dispatch, type 
 import { useAppConfirm } from "../AppConfirmProvider";
 import { API_BASE } from "../lib/media";
 import { authFetch, canAccessAdminPanel, clearSession, emptyAdminPermissions, getSessionUser, hasAdminPermission, logOut, reportClientPerformance, type AdminPermissions } from "../lib/auth";
-import type { YtDlpJob } from "../ServerDownloadDialog";
 import { isActiveWork, isFinishedWork, needsWorkAttention, showWork, workTitle } from "../lib/running-work";
 import MenuIcon from "../MenuIcon";
 import AdminTrash from "./Trash";
@@ -18,91 +17,14 @@ import "../admin-mobile.css";
 import { useBackLayer } from "../lib/back-layers";
 import { navigateApp } from "../lib/app-shell";
 import MetricsInsights from "./metrics-insights";
+import { PlaybackWorkPolicy } from "./PlaybackWorkPolicy";
+import { UserStorage } from "./UserStorage";
+import { estimateEtaFromProgress, formatAvgDownloadTime, formatBytes, formatCreatedDate, formatDownloadSpeed, formatEstimatedCompletion, formatEta, formatRate } from "./format";
+import { accountPermissions, accountPreset, libraryMemberPreset, libraryPermissions, libraryPresetLabel, libraryTypes } from "./permissions";
+import type { AdminDownloadStatus, AdminLoadTiming, AdminProcess, AdminSection, AdminUser, DeleteRequest, FolderBrowserResponse, LibraryLocation, LibraryLocationsResponse, LogsResponse, YtDlpCookiesStatus } from "./types";
+import { cacheAdminUsers, readCachedAdminUsers } from "./users-cache";
+import type { DeviceSession, LibraryConfig, LibraryContentType, LibraryMember } from "../lib/types";
 
-type LogsResponse = { files: string[]; lines: string[]; actors: string[]; total_events: number; stored_events: number; total_bytes: number; server_lines?: string[]; error_lines?: string[] };
-type PlaybackThrottle = { mode: "pause" | "limit" | "off"; limit_read_mb_per_sec: number };
-
-function PlaybackWorkPolicy() {
-  const [settings, setSettings] = useState<PlaybackThrottle | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [error, setError] = useState("");
-  const url = `${API_BASE}/api/admin/playback-throttle`;
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void authFetch(url, { signal: controller.signal }).then(async (response) => {
-      if (!response.ok) throw new Error();
-      const data = await response.json() as { settings: PlaybackThrottle };
-      if (!controller.signal.aborted) setSettings(data.settings);
-    }).catch(() => {
-      if (!controller.signal.aborted) setError("Could not load the playback work policy.");
-    });
-    return () => controller.abort();
-  }, [url]);
-
-  const saveMode = async (mode: PlaybackThrottle["mode"]) => {
-    if (!settings) return;
-    setSaving(true);
-    setError("");
-    try {
-      const response = await authFetch(url, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...settings, mode }),
-      });
-      if (!response.ok) throw new Error();
-      setSettings(await response.json() as PlaybackThrottle);
-    } catch {
-      setError("Could not save the playback work policy.");
-    } finally {
-      setSaving(false);
-    }
-  };
-
-  return <div className="mb-3 flex flex-wrap items-center gap-2 text-sm">
-    {settings && <label className="flex flex-wrap items-center gap-2">
-      <span>Background work during playback</span>
-      <select className="rounded-md border border-[#343a42] bg-[#0d1115] px-2 py-1.5 text-[#e8ebed]"
-        value={settings.mode} disabled={saving} onChange={(event) => void saveMode(event.target.value as PlaybackThrottle["mode"])}>
-        <option value="pause">Pause media processing</option>
-        <option value="limit">Limit speed</option>
-        <option value="off">Run normally</option>
-      </select>
-    </label>}
-    {error && <span role="status">{error}</span>}
-  </div>;
-}
-
-type AdminUser = { id: number; name: string; password_set: boolean; created_at: number; last_active_at: number | null; is_admin: boolean; admin_permissions: AdminPermissions; storage_quota_bytes: number | null; used_bytes: number; reserved_bytes: number; available_bytes: number | null };
-type DeviceSession = { token: string; created_at: number; device: string; user_agent: string; ip_address: string; current: boolean; expires_at: number };
-type LibraryContentType = "mixed" | "movies_tv" | "music" | "files";
-type LibraryMember = { name: string; can_view: boolean; can_delete: boolean; can_move: boolean; can_create_folders: boolean; can_upload: boolean; can_download: boolean; can_rename: boolean };
-type LibraryConfig = { content_type: LibraryContentType; members: LibraryMember[]; title_folders: string[]; trickplay_enabled: boolean; folder_structure_static: boolean };
-type LibraryLocation = { name: string; path: string; external: boolean; available: boolean; parent_library?: string; folder_path?: string };
-type LibraryLocationsResponse = { main_root: string; main_root_available: boolean; locations: LibraryLocation[] };
-type FolderBrowserResponse = { current_path: string | null; parent_path: string | null; folders: { name: string; path: string }[] };
-type DeleteRequest = { id: string; path: string; requested_by: number; requested_by_name: string; requested_at: number };
-type AdminSection = "overview" | "notifications" | "users" | "metrics" | "processes" | "locations" | "libraries" | "downloads" | "trash";
-type AdminLoadTiming = {
-  cacheState: "hit" | "miss";
-  cacheLoadTimeMs: number;
-  serverState: "loading" | "connected" | "disconnected";
-  serverLoadTimeMs?: number;
-  totalLoadTimeMs?: number;
-};
-const ADMIN_USERS_CACHE_TTL_MS = 60_000;
-const adminUsersCacheKey = (userId: number) => `tms:admin-users:${userId}`;
-const readCachedAdminUsers = (userId: number | undefined): AdminUser[] => {
-  if (typeof window === "undefined" || !userId) return [];
-  try {
-    const cached = JSON.parse(sessionStorage.getItem(adminUsersCacheKey(userId)) ?? "null") as { savedAt?: number; users?: AdminUser[] } | null;
-    return cached && Date.now() - (cached.savedAt ?? 0) < ADMIN_USERS_CACHE_TTL_MS && Array.isArray(cached.users) ? cached.users : [];
-  } catch { return []; }
-};
-const cacheAdminUsers = (userId: number | undefined, users: AdminUser[]) => {
-  if (typeof window === "undefined" || !userId) return;
-  try { sessionStorage.setItem(adminUsersCacheKey(userId), JSON.stringify({ savedAt: Date.now(), users })); } catch { /* Private browsing or a full session store should not block administration. */ }
-};
 const adminSections: AdminSection[] = ["overview", "notifications", "users", "metrics", "processes", "locations", "libraries", "downloads", "trash"];
 const adminSectionFromUrl = () => {
   if (typeof window === "undefined") return "users" as AdminSection;
@@ -110,47 +32,7 @@ const adminSectionFromUrl = () => {
   if (candidate === "activity" || candidate === "logs") return "metrics";
   return adminSections.includes(candidate as AdminSection) ? candidate as AdminSection : "users";
 };
-type YtDlpCookiesStatus = {
-  exists: boolean;
-  size_bytes: number;
-  updated_at: number | null;
-  line_count: number;
-  sample_domains: string[];
-  has_youtube_auth: boolean;
-};
-type AdminDownloadStatus = {
-  tool: { ready: boolean; checking: boolean; version: string | null; error: string | null; updated_at: number | null };
-  throttle: {
-    sleep_interval_seconds: number;
-    max_sleep_interval_seconds: number;
-    limit_rate: string;
-  };
-  cookies?: YtDlpCookiesStatus;
-};
 const normalizeLogs = (value: Partial<LogsResponse>): LogsResponse => ({ files: value.files ?? [], lines: value.lines ?? [], actors: value.actors ?? [], total_events: value.total_events ?? value.lines?.length ?? 0, stored_events: value.stored_events ?? value.total_events ?? value.lines?.length ?? 0, total_bytes: value.total_bytes ?? 0, server_lines: value.server_lines ?? [], error_lines: value.error_lines ?? [] });
-type AdminProcessTransfer = { state: string; download_speed: number; upload_speed: number; completed_bytes: number; total_bytes: number; remaining_bytes: number; eta_seconds: number; seeds: number; peers: number };
-type AdminProcess = {
-  id: string;
-  kind: string;
-  status: string;
-  title: string;
-  detail: string;
-  user_name: string | null;
-  progress: number | null;
-  started_at: number;
-  pid: number | null;
-  eta: string | null;
-  eta_seconds?: number | null;
-  avg_item_seconds?: number | null;
-  current_item?: string | null;
-  destination_path?: string | null;
-  speed?: string | null;
-  error?: string | null;
-  paused_until?: number | null;
-  transfer: AdminProcessTransfer | null;
-  actions: string[];
-};
-
 const sectionCopy: Record<AdminSection, { title: string }> = {
   overview: { title: "Admin access" },
   notifications: { title: "Requests" },
@@ -162,147 +44,17 @@ const sectionCopy: Record<AdminSection, { title: string }> = {
   downloads: { title: "yt-dlp" },
   trash: { title: "Trash" },
 };
-const libraryTypes: { value: LibraryContentType; label: string }[] = [
-  { value: "mixed", label: "Mixed media" },
-  { value: "movies_tv", label: "Movies & TV shows" },
-  { value: "music", label: "Music" },
-  { value: "files", label: "Any files" },
-];
 const isLocalHost = () => typeof window !== "undefined" && ["localhost", "127.0.0.1", "[::1]"].includes(window.location.hostname);
-const libraryMemberPreset = (member: LibraryMember | undefined): "none" | "viewer" | "user" | "editor" | "manager" => {
-  if (!member?.can_view) return "none";
-  if (member.can_delete) return "manager";
-  if (member.can_upload && member.can_download && !member.can_move && !member.can_create_folders && !member.can_rename) return "user";
-  if (member.can_move || member.can_create_folders || member.can_upload || member.can_download || member.can_rename) return "editor";
-  return "viewer";
-};
-const libraryPresetLabel = (preset: ReturnType<typeof libraryMemberPreset>) => ({ none: "No access", viewer: "Viewer", user: "User", editor: "Editor", manager: "Manager" })[preset];
-const libraryPermissions: { key: keyof Omit<LibraryMember, "name">; label: string; description: string }[] = [
-  { key: "can_view", label: "View media", description: "Browse and play" },
-  { key: "can_delete", label: "Delete", description: "Remove files" },
-  { key: "can_move", label: "Move", description: "Organize files" },
-  { key: "can_create_folders", label: "Create folders", description: "Add folders" },
-  { key: "can_upload", label: "Upload files", description: "Add files from a computer" },
-  { key: "can_download", label: "Server downloads", description: "Add yt-dlp and magnet downloads" },
-  { key: "can_rename", label: "Rename", description: "Change names" },
-];
-const accountPermissions: { key: keyof AdminPermissions; label: string; description: string }[] = [
-  { key: "access_admin_panel", label: "Access admin panel", description: "Open the dashboard and its permitted sections" },
-  { key: "view_users", label: "View users", description: "See accounts, password status, and storage usage" },
-  { key: "create_users", label: "Create users", description: "Add standard user accounts" },
-  { key: "edit_users", label: "Edit users", description: "Change passwords, quotas, and standard accounts" },
-  { key: "delete_users", label: "Delete users", description: "Remove standard accounts and revoke their sessions" },
-  { key: "view_logs", label: "View metrics", description: "See client performance and load-time metrics" },
-  { key: "view_processes", label: "View running work", description: "See active downloads, FFmpeg work, and server jobs across users" },
-  { key: "manage_libraries", label: "Manage libraries", description: "Create, configure, and remove libraries" },
-  { key: "manage_downloads", label: "Manage yt-dlp", description: "Manage yt-dlp and download pacing" },
-  { key: "logout_other_users", label: "Log out other users", description: "View and revoke remembered devices for non-admin accounts" },
-  { key: "logout_admins", label: "Log out administrators", description: "View and revoke devices for any account, including administrators" },
-];
-const accountPreset = (preset: "users" | "auditor" | "libraries") => ({
-  ...emptyAdminPermissions(),
-  access_admin_panel: true,
-  ...(preset === "users" ? { view_users: true, create_users: true, edit_users: true, delete_users: true } : {}),
-  ...(preset === "auditor" ? { view_logs: true } : {}),
-  ...(preset === "libraries" ? { manage_libraries: true } : {}),
-});
 const DEFAULT_QUOTA_GB = 100;
-const formatBytes = (bytes: number | null | undefined) => {
-  if (bytes === null || bytes === undefined) return "Unlimited";
-  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-  const units = ["B", "KB", "MB", "GB", "TB"];
-  const unit = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
-  return `${(bytes / 1024 ** unit).toFixed(unit >= 3 ? 1 : 0)} ${units[unit]}`;
-};
-function UserStorage({ user }: { user: AdminUser }) {
-  const summary = `${formatBytes(user.used_bytes)} used, ${user.storage_quota_bytes === null ? "unlimited" : `${formatBytes(user.storage_quota_bytes)} limit`}`;
-  return <div className="admin-user-storage" title={summary}>
-    <small>{formatBytes(user.used_bytes)} used</small>
-    <small>{formatBytes(user.storage_quota_bytes)}{user.storage_quota_bytes !== null ? " total" : ""}</small>
-    {user.storage_quota_bytes !== null && <progress aria-label={`${user.name} server storage`} aria-valuetext={summary} max={Math.max(1, user.storage_quota_bytes)} value={user.used_bytes} />}
-  </div>;
-}
-
 const performanceDetails = (line: string): Record<string, unknown> | null => {
   const quoted = line.match(/details="({.*?})"/)?.[1].replace(/\\"/g, '"');
   const raw = quoted ?? line.match(/details=({.*?})(?:\s|$)/)?.[1];
   if (!raw) return null;
   try { return JSON.parse(raw) as Record<string, unknown>; } catch { return null; }
 };
-const formatRate = (bytes: number) => bytes > 0 ? `${formatBytes(bytes)}/s` : "Waiting";
-const formatEta = (seconds: number) => {
-  if (!Number.isFinite(seconds) || seconds <= 0 || seconds >= 8_640_000) return "Calculating";
-  const rounded = Math.ceil(seconds);
-  const hours = Math.floor(rounded / 3600);
-  const minutes = Math.floor((rounded % 3600) / 60);
-  const remainder = rounded % 60;
-  if (hours) return `${hours}h ${minutes}m`;
-  if (minutes) return `${minutes}m ${remainder}s`;
-  return `${remainder}s`;
-};
-const estimateEtaFromProgress = (progress: number | null, startedAt: number, now: number): number | null => {
-  if (progress == null || progress <= 0 || progress >= 1) return null;
-  const elapsedSeconds = Math.max(0, now / 1000 - startedAt);
-  if (elapsedSeconds < 5) return null;
-  const estimate = Math.ceil(elapsedSeconds * (1 - progress) / progress);
-  return Number.isFinite(estimate) && estimate > 0 && estimate < 8_640_000 ? estimate : null;
-};
-const parseEtaSeconds = (eta: string): number | null => {
-  if (!eta || typeof eta !== "string") return null;
-  const str = eta.trim().toLowerCase();
-  let total = 0;
-  let matched = false;
-  const dMatch = /(\d+)\s*d/.exec(str);
-  if (dMatch) { total += parseInt(dMatch[1], 10) * 86400; matched = true; }
-  const hMatch = /(\d+)\s*h/.exec(str);
-  if (hMatch) { total += parseInt(hMatch[1], 10) * 3600; matched = true; }
-  const mMatch = /(\d+)\s*m/.exec(str);
-  if (mMatch) { total += parseInt(mMatch[1], 10) * 60; matched = true; }
-  const sMatch = /(\d+)\s*s/.exec(str);
-  if (sMatch) { total += parseInt(sMatch[1], 10); matched = true; }
-  if (matched) return total;
-
-  const colonParts = str.split(":").map((p) => parseInt(p, 10));
-  if (colonParts.length === 3 && colonParts.every((n) => !isNaN(n))) {
-    return colonParts[0] * 3600 + colonParts[1] * 60 + colonParts[2];
-  }
-  if (colonParts.length === 2 && colonParts.every((n) => !isNaN(n))) {
-    return colonParts[0] * 60 + colonParts[1];
-  }
-  return null;
-};
-const formatEstimatedCompletion = (etaSeconds: number | null | undefined, etaString: string | null | undefined): string | null => {
-  let seconds = etaSeconds;
-  if (seconds == null && etaString) {
-    seconds = parseEtaSeconds(etaString);
-  }
-  if (seconds == null || seconds <= 0 || !Number.isFinite(seconds)) return null;
-  const completionDate = new Date(Date.now() + seconds * 1000);
-  return completionDate.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
-};
-const formatAvgDownloadTime = (seconds: number | null | undefined): string | null => {
-  if (seconds == null || seconds <= 0 || !Number.isFinite(seconds)) return null;
-  if (seconds < 60) return `${Math.round(seconds)}s/item`;
-  const mins = Math.floor(seconds / 60);
-  const remSecs = Math.round(seconds % 60);
-  if (seconds < 3600) return remSecs > 0 ? `${mins}m ${remSecs}s/item` : `${mins}m/item`;
-  const hours = Math.floor(seconds / 3600);
-  const remMins = Math.floor((seconds % 3600) / 60);
-  return remMins > 0 ? `${hours}h ${remMins}m/item` : `${hours}h/item`;
-};
-const formatDownloadSpeed = (speed: string | null | undefined): string | null => {
-  if (!speed || speed === "NA") return null;
-  const num = parseFloat(speed);
-  if (!isNaN(num) && num > 0) return formatRate(num);
-  return speed;
-};
 const quotaBytes = (value: string) => Math.max(0, Math.round((Number(value) || 0) * 1024 ** 3));
 const libraryFingerprint = (library: LibraryConfig) => JSON.stringify({ content_type: library.content_type, members: library.members, trickplay_enabled: library.trickplay_enabled, folder_structure_static: library.folder_structure_static });
-const formatCreatedDate = (timestamp: number) => timestamp
-  ? new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric", year: "numeric" }).format(new Date(timestamp * 1000))
-  : "Unknown";
 const logValue = (line: string, key: string) => line.match(new RegExp(`(?:^|\\s)${key}=([^\\s]+)`))?.[1];
-
 export default function AdminDashboard({ embedded = false }: { embedded?: boolean } = {}) {
   const appConfirm = useAppConfirm();
   const currentUser = useMemo(() => getSessionUser(), []);

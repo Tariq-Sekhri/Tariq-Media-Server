@@ -69,6 +69,9 @@ Option Explicit
 
 If WScript.Arguments.Count <> 1 Then WScript.Quit 1
 
+' A quote would end the argument early and let a web page add its own options.
+If InStr(WScript.Arguments(0), Chr(34)) > 0 Then WScript.Quit 1
+
 Dim shell, powerShell, handlerScript, command
 Set shell = CreateObject("WScript.Shell")
 powerShell = shell.ExpandEnvironmentStrings("%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")

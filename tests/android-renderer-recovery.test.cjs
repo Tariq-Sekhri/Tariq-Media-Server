@@ -28,7 +28,7 @@ test('moving within a loaded queue reuses it instead of refetching the library',
 });
 
 test('a standby video slot releases the element captured before unmount', () => {
-  const watch = fs.readFileSync('app/watch/page.tsx', 'utf8');
+  const watch = fs.readFileSync('app/watch/QueueParts.tsx', 'utf8');
   const slot = watch.match(/function QueueVideoSlot[\s\S]*?\n\}/)?.[0] ?? '';
   assert.match(slot, /const video = ref\.current;\s*return \(\) => \{\s*if \(video\)/);
 });

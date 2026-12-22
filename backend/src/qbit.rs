@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 mod activity;
 use walkdir::WalkDir;
-use crate::{allocation_files_after_moves, authenticated_user, finalize_storage_reservation, hidden_async_command, launch_local_helper, magnet_display_name, magnet_info_hash, organize_completed_episode, read_libraries, read_storage_ledger, read_users, reconcile_storage_ledger, release_season_from_name, release_storage_reservation, replace_private_file, reserve_storage, safe_relative_path, supervise, unix_now, write_storage_ledger, AppState, LibraryConfig, MagnetControlRequest, MagnetDownloadRequest, MagnetPrepareRequest, MagnetStatusQuery, StoredUser, ZeroProgressObservation};
+use crate::{allocation_files_after_moves, authenticated_user, finalize_storage_reservation, hidden_async_command, launch_local_helper, magnet_display_name, magnet_info_hash, organize_completed_episode, read_libraries, read_storage_ledger, read_users, reconcile_storage_ledger, release_season_from_name, release_storage_reservation, safe_relative_path, supervise, unix_now, write_storage_ledger, AppState, LibraryConfig, MagnetControlRequest, MagnetDownloadRequest, MagnetPrepareRequest, MagnetStatusQuery, StoredUser, ZeroProgressObservation};
 
 // A tracked download that cannot reach qBittorrent, or which has not received
 // a single byte, is not a normal slow transfer.  Surface and recover it
@@ -99,7 +99,7 @@ impl MagnetJob {
     }
 }
 
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub struct MagnetJobs {
     #[serde(default)]
     pub jobs: Vec<MagnetJob>,
@@ -2200,11 +2200,7 @@ pub fn valid_magnet_link(value: &str) -> bool {
 }
 
 pub async fn read_magnet_jobs(path: &Path) -> MagnetJobs {
-    tokio::fs::read(path)
-        .await
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default()
+    crate::persistence::read_persisted_json(path).await.unwrap_or_default()
 }
 
 pub async fn write_magnet_jobs(path: &Path, jobs: &MagnetJobs) -> Result<(), StatusCode> {
@@ -2226,17 +2222,7 @@ pub async fn write_magnet_jobs(path: &Path, jobs: &MagnetJobs) -> Result<(), Sta
             "Download finished"
         );
     }
-    if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    }
-    let bytes = serde_json::to_vec_pretty(jobs).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let temporary = path.with_extension("json.tmp");
-    tokio::fs::write(&temporary, bytes)
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    replace_private_file(&temporary, path).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    crate::persistence::write_persisted_json(path, jobs).await
 }
 
 pub fn torrent_files(state: &AppState, torrent: &QbittorrentTorrent) -> Vec<(PathBuf, u64)> {
@@ -2267,6 +2253,7 @@ pub fn torrent_files(state: &AppState, torrent: &QbittorrentTorrent) -> Vec<(Pat
 #[cfg(test)]
 mod cancellation_tests {
     use super::*;
+    use crate::reserve_storage;
     #[test]
     fn selected_release_fits_remaining_quota_without_reserving_full_service_budget() {
         let gib = 1024 * 1024 * 1024;

@@ -2,9 +2,8 @@
 
 import { useState } from "react";
 
-type ContentType = "mixed" | "movies_tv" | "music" | "files";
-type Member = { name: string; can_view: boolean; can_delete: boolean; can_move: boolean; can_create_folders: boolean; can_upload: boolean; can_download: boolean; can_rename: boolean };
-type Library = { content_type: ContentType; members: Member[]; title_folders: string[]; trickplay_enabled: boolean; folder_structure_static: boolean };
+import type { LibraryConfig as Library, LibraryContentType as ContentType, LibraryMember as Member } from "../lib/types";
+
 type PermissionKey = keyof Omit<Member, "name">;
 type Preset = "none" | "viewer" | "user" | "editor" | "manager";
 type User = { name: string; is_admin: boolean };
@@ -111,7 +110,7 @@ function SideBySide(ctx: Ctx) {
           <h3>Settings {ctx.status(path) && <span className="lib-opt-save-status" role="status">{ctx.status(path)}</span>}</h3>
           <label className="lib-opt-field is-stacked"><span>Type</span><TypeSelect ctx={ctx} path={path} /></label>
           <Switch label="Static folders" checked={library.folder_structure_static} onChange={(checked) => ctx.update(path, (current) => ({ ...current, folder_structure_static: checked }))} />
-          <Switch label="Timeline previews" checked={library.trickplay_enabled} onChange={(checked) => ctx.update(path, (current) => ({ ...current, trickplay_enabled: checked }))} />
+          <Switch label="Timeline previews" checked={Boolean(library.trickplay_enabled)} onChange={(checked) => ctx.update(path, (current) => ({ ...current, trickplay_enabled: checked }))} />
         </section>
         <section>
           <h3>Access <small>{ctx.accessCount(path)} enabled</small></h3>

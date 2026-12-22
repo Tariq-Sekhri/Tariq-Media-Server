@@ -379,6 +379,47 @@ pub struct PlaybackDiagnosticsReport {
     pub estimated_mbps: Option<f64>,
     #[serde(default)]
     pub device_class: String,
+    /// Media element state at report time, for stalls that happen with data
+    /// already buffered.
+    #[serde(default)]
+    pub playback_rate: Option<f64>,
+    #[serde(default)]
+    pub ready_state: Option<u8>,
+    #[serde(default)]
+    pub network_state: Option<u8>,
+    #[serde(default)]
+    pub element_paused: Option<bool>,
+    #[serde(default)]
+    pub seeking: Option<bool>,
+    #[serde(default)]
+    pub visibility: String,
+    #[serde(default)]
+    pub audio_only: Option<bool>,
+    #[serde(default)]
+    pub buffered_ranges: String,
+    #[serde(default)]
+    pub media_error: Option<u16>,
+    /// Recent media element events since the previous report.
+    #[serde(default)]
+    pub events: Vec<MediaEventSample>,
+}
+
+#[derive(Deserialize, Debug, Clone)]
+pub struct MediaEventSample {
+    #[serde(default)]
+    pub at: u64,
+    #[serde(default)]
+    pub event: String,
+    #[serde(default)]
+    pub position: f64,
+    #[serde(default)]
+    pub ready_state: i8,
+    #[serde(default)]
+    pub network_state: i8,
+    #[serde(default)]
+    pub buffer_ahead_s: f64,
+    #[serde(default)]
+    pub detail: String,
 }
 
 pub struct DiagnosticsSummary {
@@ -469,9 +510,53 @@ pub fn log_report(report: &PlaybackDiagnosticsReport, user_id: u64, network: &st
         playing = report.playing,
         position_s = report.position.max(0.0).round() as u64,
         interval_ms = report.interval_ms.max(0.0).round() as u64,
+        playback_rate = ?report.playback_rate,
+        ready_state = ?report.ready_state,
+        network_state = ?report.network_state,
+        element_paused = ?report.element_paused,
+        seeking = ?report.seeking,
+        visibility = %short(&report.visibility, 16),
+        audio_only = ?report.audio_only,
+        buffered = %short(&report.buffered_ranges, 200),
+        media_error = ?report.media_error,
         path = %short(&report.path, 400),
         "Playback connection sample"
     );
+    // The event trail only matters around trouble; normal playback would
+    // otherwise log a line of timeupdate-free noise every report.
+    let trouble = report.stalled_now
+        || !report.stalls.is_empty()
+        || report.media_error.is_some()
+        || report.events.iter().any(|event| matches!(event.event.as_str(), "waiting" | "stalled" | "error" | "abort" | "emptied" | "pause"));
+    if trouble && !report.events.is_empty() {
+        let trail = report
+            .events
+            .iter()
+            .take(40)
+            .map(|event| {
+                let detail = if event.detail.is_empty() { String::new() } else { format!("({})", short(&event.detail, 80)) };
+                format!(
+                    "{}:{}{}@{:.1} rs={} ns={} ahead={:.1}",
+                    event.at,
+                    short(&event.event, 24),
+                    detail,
+                    event.position,
+                    event.ready_state,
+                    event.network_state,
+                    event.buffer_ahead_s
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        tracing::info!(
+            target: "tms_server::playback_net",
+            event = "playback_media_trail",
+            playback_session = %session,
+            user_id,
+            trail = %trail,
+            "Playback media event trail"
+        );
+    }
     for stall in report.stalls.iter().take(20) {
         tracing::info!(
             target: "tms_server::playback_net",

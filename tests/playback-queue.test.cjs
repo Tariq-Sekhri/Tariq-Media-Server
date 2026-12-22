@@ -267,7 +267,7 @@ test('production Watch switches to mini audio with the exact mixed queue and lea
 test('production watch navigation retains the original source and return for mixed movie queues', () => {
   const q = queue();
   const context = source({ method: 'shuffle', seed: 'fixed', anchor: 'Lib/a' });
-  const paramsFromItem = pageFunction('app/watch/page.tsx', 'paramsForItem', {
+  const paramsFromItem = pageFunction('app/watch/details.ts', 'paramsForItem', {
     ...q, ...media, watchLocationSearch: () => '?return=%2Fwrong',
   });
   const params = paramsFromItem(item('b', { catalogKind: 'movie' }), { queueSource: context, folder: 'Lib', kind: 'video', catalogKind: 'movie', queueLabel: 'Shuffled' });

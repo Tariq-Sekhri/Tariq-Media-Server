@@ -30,8 +30,11 @@ junction = "2"
 raw-window-handle = "0.6"
 rfd = "0.15"
 
+# The live server runs this profile. Optimize it while keeping incremental
+# rebuilds quick; dependencies rarely rebuild, so they get full optimization.
 [profile.dev]
 debug = "line-tables-only"
+opt-level = 1
 
-[profile.dev.package.memchr]
+[profile.dev.package."*"]
 opt-level = 3

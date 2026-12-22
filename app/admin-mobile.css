@@ -16,15 +16,13 @@
   }
 
   .admin-shell .admin-cookie-status-bar,
-  .admin-shell .admin-cookie-stats,
   .admin-shell .admin-cookie-extract-inputs {
     display: grid;
     grid-template-columns: minmax(0, 1fr);
   }
 
   .admin-shell .cookie-status-item { min-width: 0; }
-  .admin-shell .cookie-status-item :is(strong, small),
-  .admin-shell .admin-cookie-stats :is(strong, small) {
+  .admin-shell .cookie-status-item :is(strong, small) {
     white-space: normal;
     overflow: visible;
     overflow-wrap: anywhere;
@@ -52,7 +50,6 @@
   .admin-shell .admin-cookie-header-actions > button { min-height: 48px; }
 
   .admin-shell .admin-library-card > header span,
-  .admin-shell .admin-quota-list :is(span, p),
   .admin-shell .admin-cookie-body :is(small, p),
   .admin-shell .cookie-status-label,
   .admin-shell .admin-cookie-extract-group label > span,
@@ -65,7 +62,6 @@
     letter-spacing: normal;
   }
   .admin-shell .cookie-status-item strong { font-size: 16px; line-height: 1.4; }
-  .admin-shell .admin-quota-list > p { margin: 0; }
   .admin-shell .admin-cookie-guide-head { min-height: 48px; font-size: 14px; }
 
   /* The form owns the viewport while open; background navigation stays below it. */

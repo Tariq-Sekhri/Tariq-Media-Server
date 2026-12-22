@@ -63,6 +63,9 @@ try {
         }
         if ($stamp -ne $builtStamp -and $stamp -ne $pendingStamp -and [DateTime]::UtcNow -ge $retryAt) {
             Write-ControllerLog 'Building backend; existing runtime remains available.'
+            if ((Test-Path -LiteralPath $buildLog) -and (Get-Item -LiteralPath $buildLog).Length -gt 5MB) {
+                Move-Item -LiteralPath $buildLog -Destination "$buildLog.previous" -Force -ErrorAction SilentlyContinue
+            }
             $result = Start-TmsHiddenProcess -FilePath $cargo -Arguments 'build' -WorkingDirectory $backendDir -LogPath $buildLog -Wait
             if ($result -eq 0) {
                 $pendingStamp = $stamp

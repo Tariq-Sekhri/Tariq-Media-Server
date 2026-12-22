@@ -48,7 +48,7 @@ struct Service {
     #[serde(default = "default_request_budget")]
     budget_gb: u32,
 }
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct Services {
     services: Vec<Service>,
     #[serde(default)]
@@ -485,6 +485,21 @@ async fn persist_row(state: &AppState, r: &Request) -> Result<(), (StatusCode, J
         *old = r.clone();
     }
     requests::save(state, &queue).await
+}
+/// Saves the row a tick finished with, unless nothing about it changed. Idle
+/// requests would otherwise rewrite the queue file every few seconds.
+async fn persist_if_changed(state: &AppState, r: &mut Request) -> Result<(), (StatusCode, Json<Value>)> {
+    let queue: Queue = load(state, "discovery-requests.json").await?;
+    let unchanged = queue.requests.iter().find(|row| row.id == r.id).is_some_and(|saved| {
+        let mut current = r.clone();
+        current.updated_at = saved.updated_at;
+        serde_json::to_value(&current).ok() == serde_json::to_value(saved).ok()
+    });
+    if unchanged {
+        return Ok(());
+    }
+    r.updated_at = unix_now();
+    persist_row(state, r).await
 }
 async fn tag(s: &Service) -> Result<u64, (StatusCode, Json<Value>)> {
     let tags = get(s, "tag").await?;
@@ -2037,8 +2052,7 @@ fn plan_episode_releases(rows: &[Value], season: u16, needed: &BTreeSet<u16>, bu
     EpisodePlan { picks, missing: remaining, outcomes }
 }
 fn aired_before(episode: &Value, today: &str, cutoff: Option<&str>) -> bool {
-    episode["air_date"].as_str().filter(|d| d.len() >= 10).is_some_and(|d| {
-        let date = &d[..10];
+    episode["air_date"].as_str().and_then(|d| d.get(..10)).is_some_and(|date| {
         date <= today && cutoff.is_none_or(|cutoff| date < cutoff)
     })
 }
@@ -2771,7 +2785,7 @@ async fn process(
     r: &mut Request,
     config: &Services,
 ) -> Result<(), (StatusCode, Json<Value>)> {
-    tracing::info!(request_id=%r.id, title=%r.title, status=%r.status, search_started=r.search_started, torrent_hash=?r.torrent_hash, grab_guid=?r.grab_guid.as_ref().map(|g|g.chars().take(120).collect::<String>()), expected_bytes=?r.expected_bytes, "Discover process tick start");
+    tracing::debug!(request_id=%r.id, title=%r.title, status=%r.status, search_started=r.search_started, torrent_hash=?r.torrent_hash, grab_guid=?r.grab_guid.as_ref().map(|g|g.chars().take(120).collect::<String>()), expected_bytes=?r.expected_bytes, "Discover process tick start");
     let owner = read_users(&state.users_path)
         .await
         .into_iter()
@@ -2856,7 +2870,7 @@ async fn process(
     reserve(state, r, &owner, r.expected_bytes.unwrap_or(0)).await?;
     let media = ensure_media(state, &s, r).await?;
     let files = imported_files(state, &s, r, &media).await?;
-    tracing::info!(request_id=%r.id, imported_files=files.len(), "Discover process imported file scan");
+    tracing::debug!(request_id=%r.id, imported_files=files.len(), "Discover process imported file scan");
     if r.monitor_future && r.kind == "tv" {
         let now = unix_now();
         if now.saturating_sub(r.monitor_applied_at) > MONITOR_REAPPLY_SECS {
@@ -2900,7 +2914,7 @@ async fn process(
         return Ok(());
     }
     if !r.search_started && r.subscription_id.is_none() {
-        tracing::info!(request_id=%r.id, "Discover process waiting for torrent pick");
+        tracing::debug!(request_id=%r.id, "Discover process waiting for torrent pick");
         r.status = "pick".into();
         r.error = None;
         r.progress = 0.0;
@@ -2908,7 +2922,7 @@ async fn process(
         return Ok(());
     }
     let rows = queue_rows(&s, r).await?;
-    tracing::info!(request_id=%r.id, queue_rows=rows.len(), queue_download_ids=?rows.iter().filter_map(|v|v["downloadId"].as_str()).collect::<Vec<_>>(), "Discover process service queue");
+    tracing::debug!(request_id=%r.id, queue_rows=rows.len(), queue_download_ids=?rows.iter().filter_map(|v|v["downloadId"].as_str()).collect::<Vec<_>>(), "Discover process service queue");
     // An unreachable qBittorrent is recoverable: the qBit watchers relaunch
     // it (including their own zero-progress restarts). Wait for the next tick
     // instead of surfacing an error the user can do nothing about.
@@ -2940,9 +2954,9 @@ async fn process(
     let torrents = qbittorrent_all_torrents(state, &session)
         .await
         .map_err(|_| error(StatusCode::BAD_GATEWAY, "Cannot read download queue."))?;
-    tracing::info!(request_id=%r.id, qbit_total=torrents.len(), category_matches=torrents.iter().filter(|t|t.category==s.category).count(), "Discover process qBittorrent inventory");
+    tracing::debug!(request_id=%r.id, qbit_total=torrents.len(), category_matches=torrents.iter().filter(|t|t.category==s.category).count(), "Discover process qBittorrent inventory");
     for t in torrents.iter().filter(|t| t.category == s.category) {
-        tracing::info!(request_id=%r.id, hash=%t.hash, name=%t.name, state=%t.state, size=t.size, seeds=t.num_seeds, dlspeed=t.dlspeed, progress=t.progress, "Discover process category torrent");
+        tracing::debug!(request_id=%r.id, hash=%t.hash, name=%t.name, state=%t.state, size=t.size, seeds=t.num_seeds, dlspeed=t.dlspeed, progress=t.progress, "Discover process category torrent");
     }
     if let Some(hash) = r.torrent_hash.clone() {
         if !qbit_has_hash(&torrents, &s.category, &hash) {
@@ -2966,7 +2980,7 @@ async fn process(
         .iter()
         .filter(|t| t.category == s.category && hashes.contains(&t.hash.to_lowercase()))
         .collect();
-    tracing::info!(request_id=%r.id, tracked_hashes=?hashes, owned=owned.len(), owned_hashes=?owned.iter().map(|t|&t.hash).collect::<Vec<_>>(), "Discover process owned torrent match");
+    tracing::debug!(request_id=%r.id, tracked_hashes=?hashes, owned=owned.len(), owned_hashes=?owned.iter().map(|t|&t.hash).collect::<Vec<_>>(), "Discover process owned torrent match");
     if abandon_dead_grabs(state, &s, r, &rows, &owned).await? {
         persist_row(state, r).await?;
         return Ok(());
@@ -2992,7 +3006,7 @@ async fn process(
         .sum::<u64>()
         .max(r.expected_bytes.unwrap_or(0));
     let total = known_size.saturating_add(files.iter().map(|(_, b)| *b).sum());
-    tracing::info!(request_id=%r.id, known_size, expected_bytes=?r.expected_bytes, total, budget_gb=s.budget_gb, "Discover process size check");
+    tracing::debug!(request_id=%r.id, known_size, expected_bytes=?r.expected_bytes, total, budget_gb=s.budget_gb, "Discover process size check");
     if known_size > 0 && total > u64::from(s.budget_gb) * 1024 * 1024 * 1024 {
         set_monitor(&s, r, false).await?;
         for torrent in &owned {
@@ -3016,7 +3030,7 @@ async fn process(
         let ready = torrent.size > 0 || r.expected_bytes.is_some_and(|n| n > 0);
         let stopped = qbittorrent_torrent_is_stopped(torrent);
         let complete = qbittorrent_torrent_is_complete(torrent);
-        tracing::info!(request_id=%r.id, hash=%torrent.hash, ready, stopped, complete, state=%torrent.state, size=torrent.size, "Discover process resume decision");
+        tracing::debug!(request_id=%r.id, hash=%torrent.hash, ready, stopped, complete, state=%torrent.state, size=torrent.size, "Discover process resume decision");
         if ready && stopped && !complete {
             let resumed = resume_qbittorrent_torrent(state, &session, &torrent.hash).await;
             tracing::info!(request_id=%r.id, hash=%torrent.hash, resumed, "Discover process resume attempt");
@@ -3090,17 +3104,23 @@ async fn process(
                 .map(str::to_owned)
         })
     };
-    tracing::info!(request_id=%r.id, status=%r.status, progress=r.progress, error=?r.error, owned=owned.len(), rows=rows.len(), "Discover process tick complete");
+    tracing::debug!(request_id=%r.id, status=%r.status, progress=r.progress, error=?r.error, owned=owned.len(), rows=rows.len(), "Discover process tick complete");
     Ok(())
 }
+/// A request waiting for someone to choose a torrent only needs an occasional
+/// look at its library folder; choosing one changes its status.
+const PICK_RECHECK_TICKS: u32 = 6;
 pub async fn tick(state: &AppState) -> Result<(), (StatusCode, Json<Value>)> {
+    static TICKS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let recheck_picks = TICKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) % PICK_RECHECK_TICKS == 0;
     let config: Services = load(state, "discovery-services.json").await?;
     let queue: Queue = load(state, "discovery-requests.json").await?;
-    tracing::info!(requests = queue.requests.len(), "Discover tick begin");
+    tracing::debug!(requests = queue.requests.len(), "Discover tick begin");
     for mut r in queue.requests.into_iter().filter(|r| {
         r.hash.is_none()
             && requests::active(r)
             && (r.status != "ready" || r.monitor_future)
+            && (r.status != "pick" || recheck_picks)
     }) {
         let latest: Queue = load(state, "discovery-requests.json").await?;
         if !latest.requests.iter().any(|row| row.id == r.id) { continue; }
@@ -3115,14 +3135,14 @@ pub async fn tick(state: &AppState) -> Result<(), (StatusCode, Json<Value>)> {
             r.status = "queued".into();
             r.auto_download = true;
         }
-        tracing::info!(request_id=%r.id, title=%r.title, status=%r.status, "Discover tick processing request");
+        tracing::debug!(request_id=%r.id, title=%r.title, status=%r.status, "Discover tick processing request");
         if can_search_releases(&r) {
             if let Err((_, Json(value))) = prepare_release_search(state, &mut r).await {
                 tracing::warn!(request_id=%r.id, message=?value.get("message"), "Discover early release search unavailable");
                 if r.error.is_none() { r.error = value["message"].as_str().map(str::to_owned); }
             }
             if matches!(r.status.as_str(), "pending" | "failed") {
-                persist_row(state, &r).await?;
+                persist_if_changed(state, &mut r).await?;
                 continue;
             }
         }
@@ -3137,8 +3157,7 @@ pub async fn tick(state: &AppState) -> Result<(), (StatusCode, Json<Value>)> {
                 r.status = "failed".into();
             }
         }
-        r.updated_at = unix_now();
-        persist_row(state, &r).await?;
+        persist_if_changed(state, &mut r).await?;
     }
     Ok(())
 }

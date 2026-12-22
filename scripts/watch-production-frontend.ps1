@@ -117,7 +117,11 @@ try {
         Write-FrontendWatcherLog 'Source change detected; rebuilding production frontend.'
         Push-Location $ProjectRoot
         try {
-            & npm.cmd run build *>> $LogPath
+            if ((Test-Path -LiteralPath $LogPath) -and (Get-Item -LiteralPath $LogPath).Length -gt 5MB) {
+                Move-Item -LiteralPath $LogPath -Destination "$LogPath.previous" -Force -ErrorAction SilentlyContinue
+            }
+            # `*>>` writes UTF-16 into this UTF-8 log.
+            & npm.cmd run build *>&1 | ForEach-Object { "$_" } | Out-File -LiteralPath $LogPath -Append -Encoding utf8
             if ($LASTEXITCODE -ne 0) {
                 Write-FrontendWatcherLog 'Rebuild failed; keeping the current frontend running.'
                 continue

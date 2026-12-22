@@ -6,6 +6,9 @@ $requestRoot = 'C:\Users\Public\Documents\TMS Folder Picker'
 New-Item -ItemType Directory -Force -Path $requestRoot | Out-Null
 $brokerStarted = Get-Date
 $readyPath = Join-Path $requestRoot 'broker.ready'
+$pickerScript = Join-Path $PSScriptRoot 'tms-folder-picker.ps1'
+$readyInterval = [TimeSpan]::FromSeconds(5)
+$lastReady = [DateTime]::MinValue
 
 function Update-BrokerReady {
     [System.IO.File]::WriteAllText(
@@ -17,9 +20,12 @@ function Update-BrokerReady {
 Update-BrokerReady
 
 while ($true) {
-    Update-BrokerReady
-    $request = Get-ChildItem -LiteralPath $requestRoot -Filter 'tms-folder-picker-*.ps1' -File -ErrorAction SilentlyContinue |
-        Where-Object { $_.LastWriteTime -ge $brokerStarted } |
+    if ([DateTime]::UtcNow - $lastReady -ge $readyInterval) {
+        Update-BrokerReady
+        $lastReady = [DateTime]::UtcNow
+    }
+    $request = Get-ChildItem -LiteralPath $requestRoot -Filter 'tms-folder-picker-*.request' -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTime -ge $brokerStarted -and $_.BaseName -match '^tms-folder-picker-[0-9a-f-]{36}$' } |
         Sort-Object LastWriteTime |
         Select-Object -First 1
 
@@ -28,22 +34,23 @@ while ($true) {
         continue
     }
 
-    $runningPath = [System.IO.Path]::ChangeExtension($request.FullName, '.running.ps1')
+    # Request files only say "open the picker". This folder is writable by every
+    # account on the PC, so nothing in it may be executed.
     try {
-        Move-Item -LiteralPath $request.FullName -Destination $runningPath -ErrorAction Stop
+        Remove-Item -LiteralPath $request.FullName -Force -ErrorAction Stop
     } catch {
         Start-Sleep -Milliseconds 100
         continue
     }
 
-    $resultPath = $request.FullName.Substring(0, $request.FullName.Length - 4) + '.txt'
+    $resultPath = Join-Path $requestRoot ($request.BaseName + '.txt')
     try {
         & (Join-Path $PSHOME 'powershell.exe') `
             -NoProfile `
             -STA `
             -WindowStyle Hidden `
             -ExecutionPolicy Bypass `
-            -File $runningPath `
+            -File $pickerScript `
             $resultPath
         if ($LASTEXITCODE -ne 0 -and !(Test-Path -LiteralPath "$resultPath.error")) {
             throw "Folder picker process exited with code $LASTEXITCODE."
@@ -53,7 +60,5 @@ while ($true) {
             "$resultPath.error",
             ($_ | Out-String),
             [System.Text.Encoding]::UTF8)
-    } finally {
-        Remove-Item -LiteralPath $runningPath -Force -ErrorAction SilentlyContinue
     }
 }

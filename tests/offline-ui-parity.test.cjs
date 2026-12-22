@@ -86,7 +86,7 @@ const OFFLINE_DIFFERENCES = [
   { file: 'app/page.tsx', match: 'const coverImage = item.offline && item.previewKind === "image" && item.previewSrc', count: 1, reason: 'Downloaded folders use their saved copy of the original artwork instead of requesting the online poster.' },
   { file: 'app/page.tsx', match: 'aria-label={backendState === "online" ? "Server connected"', count: 1, reason: 'Connection badge exposes its current state to assistive technology.' },
   // Watch and the mini player play the local file.
-  { file: 'app/watch/page.tsx', match: 'if (details.offline) return;', count: 1, reason: 'Activity is reported to the server only for streamed media.' },
+  { file: 'app/watch/details.ts', match: 'if (details.offline) return;', count: 1, reason: 'Activity is reported to the server only for streamed media.' },
   { file: 'app/watch/page.tsx', match: 'if (details.offline && details.customQueue) {', count: 1, reason: 'Restores a queue of local files.' },
   { file: 'app/watch/page.tsx', match: 'if (details.offline && requestedQuality !== "original") {', count: 1, reason: 'Transcoding needs the server.' },
   { file: 'app/watch/page.tsx', match: 'if (details.offline || details.kind === "audio") {', count: 1, reason: 'Local files and audio bypass video inspection.' },
@@ -97,7 +97,7 @@ const OFFLINE_DIFFERENCES = [
   { file: 'app/MiniAudioPlayer.tsx', match: 'if (target.offline) {', count: 1, reason: 'Favorites of downloads are queued for sync.' },
 ];
 
-const SHARED_UI = ['app/page.tsx', 'app/watch/page.tsx', 'app/MiniAudioPlayer.tsx', 'app/WatchMiniPlayer.tsx', 'app/PlaybackProvider.tsx', 'app/OrganizeMediaModal.tsx', 'app/AppShell.tsx', 'app/TagInput.tsx', 'app/WatchPlayerControls.tsx'];
+const SHARED_UI = ['app/page.tsx', 'app/watch/page.tsx', 'app/watch/details.ts', 'app/watch/QueueParts.tsx', 'app/home/MediaPreviews.tsx', 'app/MiniAudioPlayer.tsx', 'app/WatchMiniPlayer.tsx', 'app/PlaybackProvider.tsx', 'app/OrganizeMediaModal.tsx', 'app/AppShell.tsx', 'app/TagInput.tsx', 'app/WatchPlayerControls.tsx'];
 // Code that treats offline differently: the connection state, the offline
 // playlist flag, the downloaded-item menu flag and downloaded items.
 const OFFLINE_BRANCH = [

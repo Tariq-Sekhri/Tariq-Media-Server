@@ -10,22 +10,21 @@ import { useCallback, useEffect, useEffectEvent, useLayoutEffect, useMemo, useRe
 import MobileNavigation from "./MobileNavigation";
 import LibraryPlaybackSettings from "./LibraryPlaybackSettings";
 import { Capacitor } from "@capacitor/core";
-import { API_BASE, ancestorTags, inheritedTags, resolveEpisodeMetadata, apiEntryToMediaItem, episodeNumbers, formatBytes, isMovieWatch, isShowWatch, descendantsOfFolder, mediaEvidenceForFolder, mediaUrl, previewFrameUrl, gridThumbUrl, seasonNumberForFolder, stableId, supportedFormats, titleCollectionForFolder, titleCollectionSortOrder, volumeFromSlider, volumeLabelFromSlider, sliderFromVolume, type ApiLibraryEntry, type MediaItem } from "./lib/media";
+import { API_BASE, ancestorTags, inheritedTags, resolveEpisodeMetadata, apiEntryToMediaItem, episodeNumbers, formatBytes, isMovieWatch, descendantsOfFolder, mediaEvidenceForFolder, mediaUrl, previewFrameUrl, gridThumbUrl, seasonNumberForFolder, stableId, supportedFormats, titleCollectionForFolder, titleCollectionSortOrder, type ApiLibraryEntry, type MediaItem } from "./lib/media";
 import { completeSearchToken, fuzzyMatches, matchesSearchQuery, parseSearchQuery, searchCompletionContext, searchFields } from "./lib/search";
 import { buildSearchSuggestions, canSuggestLibraryPath, searchSuggestionItemPath, type SearchSuggestion, type SuggestionKind } from "./lib/search-suggestions";
 import { offlineFolderCovers } from "./lib/offline-covers";
 import { catalogTitleQueries, formatEpisodeTiming, formatMovieTiming, formatSeriesTiming, resolveCatalogTitle, type CardTiming } from "./lib/catalog-title";
 import { browseTagFilters } from "./lib/browse-tag-filters";
 import { queueSourceForItem, startPagedShuffle, startPlaybackQueue, writeQueueSource, type QueueSource } from "./lib/playback-queue";
-import { authFetch, canAccessAdminPanel, clearSession, getSessionToken, getSessionUser, hasAdminPermission, isAbortError, logOut, reportClientError, reportClientPerformance } from "./lib/auth";
+import { authFetch, canAccessAdminPanel, clearSession, getSessionUser, hasAdminPermission, isAbortError, logOut, reportClientError, reportClientPerformance } from "./lib/auth";
 import { DEFAULT_PLAYBACK_PREFERENCES, normalizeImageSeconds, PLAYBACK_BUFFER_OPTIONS, playbackPreferencesFromState, type PlaybackBuffer, type PlaybackPreferences } from "./lib/playback";
-import { clearBrowseSnapshot, readBrowseSnapshot, restoreBrowseScroll, saveBrowseSnapshot, shouldDeferLibraryRefetch, updateSnapshotScroll } from "./lib/browse-cache";
-import { readCachedAspectRatio, readCachedThumbFrame, writeCachedAspectRatio, writeCachedThumbFrame } from "./lib/thumb-cache";
-import { useViewportMedia } from "./lib/use-viewport-load";
+import { clearBrowseSnapshot, readBrowseSnapshot, restoreBrowseScroll, saveBrowseSnapshot, updateSnapshotScroll } from "./lib/browse-cache";
+import { readCachedAspectRatio, writeCachedAspectRatio } from "./lib/thumb-cache";
 import { discardPreparedAudio, setViewportAudio } from "./lib/audio-preload";
+import { keepIfEqual, startPolling, type Poller } from "./lib/poll";
 import { useDragScroll } from "./lib/use-drag-scroll";
 import { reportImageResult } from "./lib/image-metrics";
-import { applyVideoPreviewTime, ensureFrameAt, playPreviewFromStart, resetPreviewFrame, stopVideoPreview, waitForMetadata } from "./lib/video-preview";
 import { mainNavigation } from "./lib/navigation";
 import ImageDurationControl from "./ImageDurationControl";
 import MagnetDownloader from "./MagnetDownloader";
@@ -49,12 +48,16 @@ import Discover from "./discover/Discover";
 import CachedArtworkImage from "./CachedArtworkImage";
 import MenuIcon from "./MenuIcon";
 import packageInfo from "../package.json";
+import { NowPlayingEq, PreviewAudioPlayer, audioWaveformFor } from "./home/AudioPreview";
+import { CatalogArtwork, CatalogBadgeIcon, CatalogRuntimeBadge, EpisodeVideoPreview, VideoPreviewThumb, ViewportImageThumb } from "./home/MediaPreviews";
+import { DEFAULT_LIBRARY_BROWSE_PREFS, FAVORITES_FILTER, normalizeActiveTags, parseCatalogFilter, readLibraryBrowsePrefs, validSortField, writeLibraryBrowsePrefs } from "./home/browse-preferences";
+import { collectDroppedUploadFiles } from "./home/dropped-files";
+import { MAGNET_GROUP_AFTER, fileNameExtension, fileNameStem, formatJobStoppedTime, formatListDuration, formatUploadRate, formatUploadSize, libraryDisplayName, libraryTypeLabel, magnetEtaLabel, magnetGroupSummary, magnetGroupTitle, magnetIsPaused, magnetRateLabel } from "./home/format";
+import { cachedFolderFromRoot, libraryCachePageKey, readLibraryCache, writeLibraryCache } from "./home/library-cache";
+import type { BackendState, BackgroundMagnetDownload, BackgroundMagnetStatus, CatalogFilter, CollectionSidebarSort, LibraryCache, LibraryDebugInfo, LibraryView, OfflineUserState, Section, SidebarContext, SidebarSort, SortDirection, SortField, StorageQuota, TitleMetadata, UploadCandidate, UploadQueueItem, UserState } from "./home/types";
+import type { DeviceSession, LibraryConfig, LibraryContentType, Playlist, TagDefinition, TrashEntry } from "./lib/types";
+import type { WatchProgress } from "./lib/watch-progress";
 
-type Section = "discover" | "library" | "recent" | "new" | "favorites" | "playlists" | "offline" | "trash" | "notes";
-type SortField = "opened" | "date" | "name" | "size" | "length" | "type";
-type SortDirection = "asc" | "desc";
-type SidebarSort = "count" | "recent" | "name";
-type CollectionSidebarSort = "count" | "opened" | "name";
 const collectionOpenedStorageKey = (userId: number) => `tms_collection_last_opened:${userId}`;
 const readCollectionLastOpened = (userId?: number): Record<string, number> => {
   if (typeof window === "undefined" || userId === undefined) return {};
@@ -64,65 +67,19 @@ const readCollectionLastOpened = (userId?: number): Record<string, number> => {
     return Object.fromEntries(Object.entries(stored).filter(([, value]) => typeof value === "number" && Number.isFinite(value) && value > 0));
   } catch { return {}; }
 };
-type LibraryContentType = "mixed" | "movies_tv" | "music" | "files";
-type BackgroundMagnetDownload = { hash: string; name: string; state: string; progress: number; download_speed: number; eta: number; completed?: number; total?: number; amount_left?: number; complete: boolean; stopped: boolean; speed_cap_enabled?: boolean | null };
-type BackgroundMagnetStatus = { downloads?: BackgroundMagnetDownload[]; connected?: boolean; message?: string; qbittorrent_checked?: boolean };
-type LibraryMember = { name: string; can_view: boolean; can_delete: boolean; can_move: boolean; can_create_folders: boolean; can_upload: boolean; can_download: boolean; can_rename: boolean };
-type LibraryConfig = { content_type: LibraryContentType; members: LibraryMember[]; title_folders: string[]; folder_structure_static: boolean };
-type BackendState = "loading" | "cached" | "online" | "offline";
-type EpisodeMetadata = { id: string; name?: string; title?: string; season: number; episode: number; thumbnail?: string; released?: string };
-type TrailerMetadata = { source?: string; type?: string; name?: string };
-type TitleMetadata = { id: string; name: string; type: "movie" | "series"; releaseInfo?: string; imdbRating?: string; runtime?: string; genres?: string[]; description?: string; poster?: string; background?: string; trailers?: TrailerMetadata[]; videos?: EpisodeMetadata[] };
 type TitleEvidence = ReturnType<typeof mediaEvidenceForFolder>;
 type CatalogTitle = { path: string; title: string; evidence: TitleEvidence };
-type PlaybackState = { position: number; duration: number; updated: number; completed?: boolean };
-type Playlist = { id: string; name: string; paths: string[]; created_at: number; updated_at?: number };
-type TagDefinition = { name: string; created_at: number; updated_at?: number };
-type UserState = { favorites: string[]; playback: Record<string, PlaybackState>; last_accessed?: Record<string, number>; tags: Record<string, string[]>; tag_catalog?: Record<string, TagDefinition>; playlists: Record<string, Playlist>; playback_preferences?: PlaybackPreferences };
-// "needs-file" rows come back from the server after a reload: the partial
-// upload is safe there, but the browser needs the file selected again.
-type UploadQueueStatus = "pending" | "uploading" | "paused" | "complete" | "error" | "needs-file";
-type UploadQueueItem = { id: string; file: File | null; name: string; size: number; lastModified: number; parentPath: string; relativePath: string; status: UploadQueueStatus; progress: number; uploadedBytes: number; speed: number; sessionId?: string; error?: string };
 const OFFLINE_RETURN_KEY = "tms-offline-return-location";
 // Files upload two at a time, leaving browser connections free for browsing.
 const UPLOAD_CONCURRENCY = 2;
-type UploadCandidate = { file: File; relativePath?: string };
-type WebkitEntry = { isFile: boolean; isDirectory: boolean; fullPath: string };
-type WebkitFileEntry = WebkitEntry & { file: (success: (file: File) => void, failure?: () => void) => void };
-type WebkitDirectoryEntry = WebkitEntry & { createReader: () => { readEntries: (success: (entries: WebkitEntry[]) => void, failure?: () => void) => void } };
-type TrashEntry = { id: string; original_path: string; stored_name: string; name: string; kind: "file" | "folder"; size: number; deleted_at: number };
-type DeviceSession = { token: string; created_at: number; device: string; user_agent: string; ip_address: string; current: boolean; expires_at: number };
-type StorageQuota = { storage_quota_bytes: number | null; used_bytes: number; reserved_bytes: number; available_bytes: number | null; unlimited: boolean };
-type SidebarContext = { kind: "playlists" | "tags"; x: number; y: number } | { kind: "playlist"; playlist: Playlist; x: number; y: number } | { kind: "tag"; tagName: string; x: number; y: number };
 // The server path is authoritative. Rebuilding it from a display name can
 // target a path that does not exist after a rename or cached metadata update.
 const mediaPath = (item: MediaItem) => item.path ?? (item.kind === "folder" ? item.parent ? `${item.parent}/${item.name}` : item.name : undefined);
 const rewritePathPrefix = (value: string, source: string, destination: string) => value === source ? destination : value.startsWith(`${source}/`) ? `${destination}${value.slice(source.length)}` : value;
-type LibraryCache = {
-  version: 13;
-  userId: number;
-  savedAt: number;
-  entries: ApiLibraryEntry[];
-  pages: Record<string, ApiLibraryEntry[]>;
-  favoritePaths: string[];
-  userState: UserState;
-  libraries: Record<string, LibraryConfig>;
-  folderCovers: Record<string, string>;
-  titleMetadata: Record<string, TitleMetadata>;
-};
-
 const LIBRARY_PAGE_SIZE = 100;
 const libraryConsumedCount = (response: Response, fetchedLength: number) => {
   const consumed = Number(response.headers.get("x-tms-consumed"));
   return Number.isFinite(consumed) && consumed > 0 ? consumed : fetchedLength;
-};
-const fileNameStem = (name: string) => {
-  const extensionIndex = name.lastIndexOf(".");
-  return extensionIndex > 0 ? name.slice(0, extensionIndex) : name;
-};
-const fileNameExtension = (name: string) => {
-  const extensionIndex = name.lastIndexOf(".");
-  return extensionIndex > 0 ? name.slice(extensionIndex) : "";
 };
 // Latest timestamp recorded strictly below each folder, built once per
 // user-state object instead of scanning it for every folder card.
@@ -141,7 +98,7 @@ const latestBelow = <T,>(records: Record<string, T>, timestampOf: (record: T) =>
   latestBelowCache.set(records, latest);
   return latest;
 };
-const openedTimestamp = (item: MediaItem, lastAccessed: Record<string, number>, playback: Record<string, PlaybackState>) => {
+const openedTimestamp = (item: MediaItem, lastAccessed: Record<string, number>, playback: Record<string, WatchProgress>) => {
   // Recent is for items the user actually opened or played. Do not use the
   // added date as a fallback, or every new library item becomes "recent".
   if (!item.path) return undefined;
@@ -154,8 +111,7 @@ const openedTimestamp = (item: MediaItem, lastAccessed: Record<string, number>, 
   const timestamp = Math.max(lastAccessed[item.path] ?? 0, playback[item.path]?.updated ?? 0, descendantAccessed, descendantPlayed);
   return timestamp > 0 ? timestamp : undefined;
 };
-type OfflineUserState = Pick<UserState, "favorites" | "tags" | "tag_catalog" | "playlists"> & Record<string, unknown>;
-const withOpenedMetadata = (item: MediaItem, lastAccessed: Record<string, number>, playback: Record<string, PlaybackState>, extras: Partial<MediaItem> = {}) => {
+const withOpenedMetadata = (item: MediaItem, lastAccessed: Record<string, number>, playback: Record<string, WatchProgress>, extras: Partial<MediaItem> = {}) => {
   const timestamp = openedTimestamp(item, lastAccessed, playback);
   return {
     ...item,
@@ -170,8 +126,6 @@ const indexSidebarTree = (entries: MediaItem[]): Record<string, MediaItem[]> => 
   if (item.kind === "folder" && item.path) tree[item.path] ??= [];
   return tree;
 }, {});
-type CatalogFilter = "all" | "movie" | "series";
-const parseCatalogFilter = (value: string | null): CatalogFilter => value === "movies" ? "movie" : value === "shows" ? "series" : "all";
 const libraryApiUrl = (sort: SortField, direction: SortDirection, folder?: string | null, offset = 0, limit?: number) => {
   const params = new URLSearchParams({ sort, direction });
   if (folder) {
@@ -181,12 +135,6 @@ const libraryApiUrl = (sort: SortField, direction: SortDirection, folder?: strin
   }
   return `${API_BASE}/api/library?${params}`;
 };
-const LIBRARY_CACHE_DB = "tms-client-cache";
-const LIBRARY_CACHE_STORE = "library-cache-v13";
-// IndexedDB only runs onupgradeneeded when this version increases. Bump it
-// whenever the library cache moves to a new object store.
-const LIBRARY_CACHE_DB_VERSION = 2;
-const LEGACY_LIBRARY_CACHE_KEY = "framebox:library-cache:v6";
 // Keep in-memory Fast Refresh state from pinning metadata selected by an older
 // matching policy. Bump alongside a meaningful matcher change.
 const TITLE_METADATA_MATCH_VERSION = 9;
@@ -207,290 +155,8 @@ const titleMetadataKey = (path: string, kind: string) => `${path}::${kind}::v${T
 const PLAYBACK_QUEUE_KEY = "tms:playback-queue:v1";
 const LEGACY_PLAYBACK_QUEUE_KEY = "framebox:playback-queue:v1";
 const PLAYBACK_QUEUE_ORDER_KEY = "tms:playback-queue-order:v1";
-const FAVORITES_FILTER = "Favorites";
-const LIBRARY_BROWSE_PREFS_KEY = "tms_library_browse_prefs";
-type LibraryView = "grid" | "list";
-type LibraryServerBatch = {
-  id: number;
-  count: number;
-  durationMs: number;
-  imageCount: number;
-  imagesLoaded: number;
-  imagesFailed: number;
-  imagesReadyMs?: number;
-};
-
-type LibraryDebugInfo = {
-  cacheState?: "hit" | "miss";
-  cacheLoadTimeMs?: number;
-  serverLoadTimeMs?: number;
-  totalWaitMs?: number;
-  imageLoadTimeMs?: number;
-  serverBatches?: LibraryServerBatch[];
-  folder?: string | null;
-};
-type LibraryBrowsePreferences = { sort: SortField; sortDirection: SortDirection; tag: string; view: LibraryView };
-type LibraryBrowsePreferenceStore = { version: 3; root: LibraryBrowsePreferences; folders: Record<string, LibraryBrowsePreferences> };
-const DEFAULT_LIBRARY_BROWSE_PREFS: LibraryBrowsePreferences = { sort: "opened", sortDirection: "desc", tag: "All", view: "grid" };
-const validSortField = (value: string | null | undefined): SortField | null =>
-  value === "name" || value === "size" || value === "length" || value === "type" || value === "date" || value === "opened" ? value : null;
-const normalizeLibraryBrowsePrefs = (prefs: Partial<LibraryBrowsePreferences> | null | undefined): LibraryBrowsePreferences => ({
-  sort: validSortField(prefs?.sort) ?? DEFAULT_LIBRARY_BROWSE_PREFS.sort,
-  sortDirection: prefs?.sortDirection === "asc" ? "asc" : "desc",
-  tag: typeof prefs?.tag === "string" && prefs.tag ? prefs.tag : DEFAULT_LIBRARY_BROWSE_PREFS.tag,
-  view: prefs?.view === "list" ? "list" : "grid",
-});
-const normalizeActiveTags = (values: string[]): string[] => {
-  const raw = values.length > 1 ? values : (() => {
-    const value = values[0] ?? "";
-    try {
-      const parsed = JSON.parse(value);
-      return Array.isArray(parsed) ? parsed : [value];
-    } catch {
-      return [value];
-    }
-  })();
-  return [...new Set(raw.filter((value): value is string => typeof value === "string" && value && value !== "All"))].slice(-1);
-};
-const readLibraryBrowsePreferenceStore = (): LibraryBrowsePreferenceStore => {
-  if (typeof window === "undefined") return { version: 3, root: DEFAULT_LIBRARY_BROWSE_PREFS, folders: {} };
-  try {
-    const parsed = JSON.parse(window.localStorage.getItem(LIBRARY_BROWSE_PREFS_KEY) ?? "null") as Partial<LibraryBrowsePreferenceStore & LibraryBrowsePreferences> | null;
-    if (parsed?.version === 3) return { version: 3, root: normalizeLibraryBrowsePrefs(parsed.root), folders: parsed.folders ?? {} };
-    // Keep the previous global view as the root default, then remember each
-    // library and folder independently from this point onward.
-    const legacyView = window.localStorage.getItem("tms_library_view") === "list" ? "list" : "grid";
-    if (parsed?.version === 2) return { version: 3, root: { ...normalizeLibraryBrowsePrefs(parsed.root), view: legacyView }, folders: parsed.folders ?? {} };
-    return { version: 3, root: { ...normalizeLibraryBrowsePrefs(parsed), view: legacyView }, folders: {} };
-  } catch {
-    return { version: 3, root: DEFAULT_LIBRARY_BROWSE_PREFS, folders: {} };
-  }
-};
-const SEASON_FOLDER = /^(season|series|s)\s*\d+$|^specials$/i;
-const readLibraryBrowsePrefs = (folder?: string | null): LibraryBrowsePreferences => {
-  const store = readLibraryBrowsePreferenceStore();
-  // Do not leak a root filter into a folder that has never saved one.
-  if (!folder) return store.root;
-  const saved = store.folders[folder];
-  // Seasons list episodes in order until the user picks another sort.
-  if (!saved?.sort && SEASON_FOLDER.test(folder.split("/").pop() ?? "")) return normalizeLibraryBrowsePrefs({ ...saved, sort: "name", sortDirection: "asc" });
-  return normalizeLibraryBrowsePrefs(saved);
-};
-const writeLibraryBrowsePrefs = (prefs: Partial<LibraryBrowsePreferences>, folder?: string | null) => {
-  if (typeof window === "undefined") return;
-  try {
-    const store = readLibraryBrowsePreferenceStore();
-    if (folder) store.folders[folder] = { ...readLibraryBrowsePrefs(folder), ...prefs };
-    else store.root = { ...store.root, ...prefs };
-    window.localStorage.setItem(LIBRARY_BROWSE_PREFS_KEY, JSON.stringify(store));
-  } catch {}
-};
 const defaultLibraryConfig = (): LibraryConfig => ({ content_type: "mixed", members: [{ name: "Tariq", can_view: true, can_delete: true, can_move: true, can_create_folders: true, can_upload: true, can_download: true, can_rename: true }], title_folders: [], folder_structure_static: false });
-const libraryDisplayName = (name: string) => name.replace(/\bmoives(?= and shows\b)/gi, "Movies");
-
-const libraryTypeLabel = (contentType: LibraryContentType) => ({ mixed: "Mixed media", movies_tv: "Movies & TV shows", music: "Music", files: "Any files" })[contentType];
-const formatMediaDuration = (seconds?: number) => {
-  if (!seconds || !Number.isFinite(seconds)) return "";
-  const total = Math.max(0, Math.round(seconds));
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor((total % 3600) / 60);
-  const remainder = total % 60;
-  return hours ? `${hours}h ${String(minutes).padStart(2, "0")}m` : minutes ? `${minutes}m ${String(remainder).padStart(2, "0")}s` : `${remainder}s`;
-};
-const formatListDuration = (seconds?: number) => {
-  if (!seconds || !Number.isFinite(seconds)) return "";
-  const total = Math.max(0, Math.floor(seconds));
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor((total % 3600) / 60);
-  const remainder = total % 60;
-  return hours
-    ? `${hours}:${String(minutes).padStart(2, "0")}:${String(remainder).padStart(2, "0")}`
-    : `${minutes}:${String(remainder).padStart(2, "0")}`;
-};
-const formatJobStoppedTime = (timestamp?: number) => {
-  if (!timestamp) return "";
-  const date = new Date(timestamp * 1000);
-  if (Number.isNaN(date.getTime())) return "";
-  const isToday = new Date().toDateString() === date.toDateString();
-  return isToday
-    ? date.toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })
-    : date.toLocaleDateString([], { month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
-};
-const formatUploadSize = (bytes: number) => bytes <= 0
-  ? "0 B"
-  : bytes >= 1024 ** 4
-    ? `${(bytes / 1024 ** 4).toFixed(2)} TB`
-  : bytes >= 1024 * 1024 * 1024
-    ? `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
-  : bytes >= 1024 * 1024
-    ? `${(bytes / (1024 * 1024)).toFixed(bytes >= 10 * 1024 * 1024 ? 0 : 1)} MB`
-    : `${Math.max(1, Math.round(bytes / 1024))} KB`;
-const formatUploadRate = (bytesPerSecond: number) => bytesPerSecond > 0 ? `${formatUploadSize(bytesPerSecond)}/s` : "Calculating";
-const magnetRateLabel = (bytesPerSecond: number) => bytesPerSecond > 0 ? `${(bytesPerSecond / 1024 / 1024).toFixed(1)} MB/s` : "Connecting";
-const magnetEtaLabel = (seconds: number) => {
-  if (!Number.isFinite(seconds) || seconds <= 0 || seconds >= 8_640_000) return "Calculating";
-  const minutes = Math.ceil(seconds / 60);
-  return minutes >= 60 ? `${Math.floor(minutes / 60)}h ${minutes % 60}m left` : `${minutes}m left`;
-};
-// More than this many active downloads collapse into one combined card.
-const MAGNET_GROUP_AFTER = 2;
-const magnetIsPaused = (download: BackgroundMagnetDownload) => /paused|stopped/i.test(download.state);
-// The shared start of the release names ("Avatar Seven Havens"), cut at a word
-// boundary so a partial episode tag like "S01E0" is not shown.
-const magnetGroupTitle = (downloads: BackgroundMagnetDownload[]) => {
-  const names = downloads.map((download) => download.name);
-  let prefix = names[0] ?? "";
-  for (const name of names.slice(1)) {
-    let length = 0;
-    while (length < prefix.length && length < name.length && prefix[length].toLowerCase() === name[length].toLowerCase()) length += 1;
-    prefix = prefix.slice(0, length);
-  }
-  if (!names.every((name) => name.length === prefix.length)) prefix = prefix.replace(/[^\s._-]*$/, "");
-  const title = prefix.replace(/[._]+/g, " ").replace(/[\s-]+$/, "").trim();
-  return title.length >= 3 ? title : "";
-};
-const magnetGroupSummary = (downloads: BackgroundMagnetDownload[]) => {
-  const sized = downloads.every((download) => (download.total ?? 0) > 0);
-  const total = downloads.reduce((sum, download) => sum + (download.total ?? 0), 0);
-  const progress = sized && total > 0
-    ? downloads.reduce((sum, download) => sum + Math.min(download.total ?? 0, download.completed ?? 0), 0) / total
-    : downloads.reduce((sum, download) => sum + Math.max(0, Math.min(1, download.progress)), 0) / Math.max(1, downloads.length);
-  const running = downloads.filter((download) => !magnetIsPaused(download));
-  const speed = running.reduce((sum, download) => sum + download.download_speed, 0);
-  // Downloads share one connection, so the whole batch finishes when its
-  // remaining bytes drain at the combined speed, or when the slowest one does.
-  const remaining = running.reduce((sum, download) => sum + (download.amount_left ?? 0), 0);
-  const etas = running.map((download) => download.eta).filter((eta) => eta > 0 && eta < 8_640_000);
-  const eta = speed > 0 && remaining > 0 ? Math.max(remaining / speed, ...etas) : etas.length ? Math.max(...etas) : 0;
-  return { progress, speed, eta, paused: downloads.length - running.length };
-};
-
-const readDirectoryEntries = async (reader: ReturnType<WebkitDirectoryEntry["createReader"]>) => {
-  const entries: WebkitEntry[] = [];
-  while (true) {
-    const batch = await new Promise<WebkitEntry[]>((resolve) => reader.readEntries(resolve, () => resolve([])));
-    if (!batch.length) return entries;
-    entries.push(...batch);
-  }
-};
-
-const collectDroppedEntryFiles = async (entry: WebkitEntry): Promise<UploadCandidate[]> => {
-  if (entry.isFile) {
-    return new Promise((resolve) => (entry as WebkitFileEntry).file(
-      (file) => resolve([{ file, relativePath: entry.fullPath.replace(/^\/+/, "") || file.name }]),
-      () => resolve([]),
-    ));
-  }
-  if (!entry.isDirectory) return [];
-  const entries = await readDirectoryEntries((entry as WebkitDirectoryEntry).createReader());
-  return (await Promise.all(entries.map(collectDroppedEntryFiles))).flat();
-};
-
-const collectDroppedUploadFiles = async (dataTransfer: DataTransfer): Promise<UploadCandidate[]> => {
-  const entries = Array.from(dataTransfer.items)
-    .map((item) => (item as DataTransferItem & { webkitGetAsEntry?: () => WebkitEntry | null }).webkitGetAsEntry?.())
-    .filter((entry): entry is WebkitEntry => entry !== null && entry !== undefined);
-  if (!entries.length) return Array.from(dataTransfer.files).map((file) => ({ file }));
-  return (await Promise.all(entries.map(collectDroppedEntryFiles))).flat();
-};
-
-const libraryCachePageKey = (folder: string | null, sort: SortField, direction: SortDirection) => `${folder ?? "root"}\u0000${sort}\u0000${direction}`;
-const cachedFolderFromRoot = (cache: LibraryCache, folder: string | null): ApiLibraryEntry[] | null => {
-  if (!cache.entries.length) return null;
-  if (!folder) return cache.entries;
-  const prefix = `${folder}/`;
-  const children = cache.entries.filter((entry) => entry.path.startsWith(prefix) && !entry.path.slice(prefix.length).includes("/"));
-  // Root scans do not follow external library junctions, so an absent folder
-  // must still be loaded from the server rather than shown as an empty hit.
-  return children.length ? children : null;
-};
 const emptyUserState = (): UserState => ({ favorites: [], playback: {}, tags: {}, tag_catalog: {}, playlists: {} });
-
-let libraryCacheDbPromise: Promise<IDBDatabase> | null = null;
-const openLibraryCacheDb = () => {
-  if (libraryCacheDbPromise) return libraryCacheDbPromise;
-  libraryCacheDbPromise = new Promise<IDBDatabase>((resolve, reject) => {
-    const request = indexedDB.open(LIBRARY_CACHE_DB, LIBRARY_CACHE_DB_VERSION);
-    request.onupgradeneeded = () => {
-      if (!request.result.objectStoreNames.contains(LIBRARY_CACHE_STORE)) {
-        request.result.createObjectStore(LIBRARY_CACHE_STORE);
-      }
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => reject(request.error);
-  });
-  return libraryCacheDbPromise;
-};
-
-let activeCacheReadPromise: Promise<LibraryCache | null> | null = null;
-
-const readLibraryCache = async (userId: number | undefined): Promise<LibraryCache | null> => {
-  if (userId === undefined) return null;
-  if (activeCacheReadPromise) return activeCacheReadPromise;
-
-  activeCacheReadPromise = (async () => {
-    try {
-      const database = await openLibraryCacheDb();
-      const parsed = await new Promise<LibraryCache | null>((resolve, reject) => {
-        const request = database.transaction(LIBRARY_CACHE_STORE, "readonly").objectStore(LIBRARY_CACHE_STORE).get(userId);
-        request.onsuccess = () => resolve((request.result as LibraryCache | undefined) ?? null);
-        request.onerror = () => reject(request.error);
-      });
-      if (!parsed) {
-        console.log(`[Cache DB] readLibraryCache found no record for user ${userId}`);
-        return null;
-      }
-      const isValid = parsed.version === 13 && parsed.userId === userId && Array.isArray(parsed.entries) && Array.isArray(parsed.favoritePaths) && parsed.pages && parsed.userState;
-      if (!isValid) {
-        console.warn(`[Cache DB] readLibraryCache found INVALID record for user ${userId}. version=${parsed.version}, expected 13. keys=${Object.keys(parsed)}`);
-        return null;
-      }
-      console.log(`[Cache DB] Successfully read cache for user ${userId}. pages keys: ${Object.keys(parsed.pages).length}`);
-      return parsed;
-    } catch (err) {
-      console.error(`[Cache DB] Failed to read cache for user ${userId}:`, err);
-      return null;
-    } finally {
-      activeCacheReadPromise = null;
-    }
-  })();
-
-  return activeCacheReadPromise;
-};
-
-let writeLibraryCacheTimeout: ReturnType<typeof setTimeout> | null = null;
-const writeLibraryCache = (cache: LibraryCache, immediate = false) => {
-  if (writeLibraryCacheTimeout) clearTimeout(writeLibraryCacheTimeout);
-  const persist = async () => {
-    try {
-      const database = await openLibraryCacheDb();
-      await new Promise<void>((resolve, reject) => {
-        const transaction = database.transaction(LIBRARY_CACHE_STORE, "readwrite");
-        transaction.objectStore(LIBRARY_CACHE_STORE).put(cache, cache.userId);
-        transaction.oncomplete = () => {
-          console.log(`[Cache DB] Successfully wrote cache to IndexedDB for user ${cache.userId}`);
-          resolve();
-        };
-        transaction.onerror = () => {
-          console.error(`[Cache DB] Error writing cache to IndexedDB:`, transaction.error);
-          reject(transaction.error);
-        };
-        transaction.onabort = () => {
-          console.error(`[Cache DB] Aborted writing cache to IndexedDB:`, transaction.error);
-          reject(transaction.error);
-        };
-      });
-      localStorage.removeItem(LEGACY_LIBRARY_CACHE_KEY);
-    } catch (err) {
-      console.error(`[Cache DB] Failed to write cache to IndexedDB:`, err);
-    }
-  };
-  // A folder click navigates to a new document. Persist server pages before
-  // that navigation can discard a delayed write; debounce metadata updates.
-  if (immediate) return persist();
-  writeLibraryCacheTimeout = setTimeout(() => { void persist(); }, 1000);
-};
-
 const storedPlaybackQueue = (items: MediaItem[]) => JSON.stringify({
   paths: items.flatMap((item) => item.path ? [item.path] : []),
   offlineEntries: items.flatMap((item) => {
@@ -507,7 +173,6 @@ const storedPlaybackQueue = (items: MediaItem[]) => JSON.stringify({
   }),
   createdAt: Date.now(),
 });
-
 const shuffleMedia = (items: MediaItem[]) => {
   const shuffled = [...items];
   for (let index = shuffled.length - 1; index > 0; index -= 1) {
@@ -516,420 +181,6 @@ const shuffleMedia = (items: MediaItem[]) => {
   }
   return shuffled;
 };
-
-function CatalogBadgeIcon({ kind }: { kind: "movie" | "series" }) {
-  if (kind === "series") {
-    return (
-      <svg className="catalog-badge-icon" viewBox="0 0 24 24" aria-hidden="true">
-        <rect x="8.5" y="10.5" width="12" height="8.5" rx="1.4" fill="currentColor" opacity="0.3" />
-        <rect x="7" y="9" width="12" height="8.5" rx="1.4" fill="currentColor" opacity="0.52" />
-        <rect x="5.5" y="7.5" width="12" height="8.5" rx="1.4" fill="currentColor" opacity="0.74" />
-        <rect x="4" y="6" width="12" height="8.5" rx="1.4" fill="currentColor" />
-        <path className="catalog-badge-icon-play" d="M9.1 9.2v5.6l4.2-2.8z" />
-      </svg>
-    );
-  }
-
-  return (
-    <svg className="catalog-badge-icon catalog-badge-icon-movie" viewBox="0 0 24 24" aria-hidden="true">
-      <circle cx="12" cy="11" r="7.6" fill="none" stroke="currentColor" strokeWidth="1.55" />
-      <circle cx="12" cy="11" r="0.95" fill="currentColor" />
-      <circle cx="12" cy="5.75" r="1.65" fill="none" stroke="currentColor" strokeWidth="1.55" />
-      <circle cx="12" cy="16.25" r="1.65" fill="none" stroke="currentColor" strokeWidth="1.55" />
-      <circle cx="6.75" cy="11" r="1.65" fill="none" stroke="currentColor" strokeWidth="1.55" />
-      <circle cx="17.25" cy="11" r="1.65" fill="none" stroke="currentColor" strokeWidth="1.55" />
-      <circle cx="8.95" cy="7.95" r="0.55" fill="currentColor" />
-      <circle cx="15.05" cy="7.95" r="0.55" fill="currentColor" />
-      <circle cx="8.95" cy="14.05" r="0.55" fill="currentColor" />
-      <circle cx="15.05" cy="14.05" r="0.55" fill="currentColor" />
-      <path d="M19.6 18.6h3.6" fill="none" stroke="currentColor" strokeWidth="1.55" strokeLinecap="round" />
-    </svg>
-  );
-}
-
-function VideoPreviewThumb({ src, className, videoPath, onRatio }: { src: string; className?: string; videoPath?: string; onRatio?: (ratio: number) => void }) {
-  const { ref, shouldLoad } = useViewportMedia<HTMLDivElement>();
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const onRatioRef = useRef(onRatio);
-  onRatioRef.current = onRatio;
-  const previewTimeRef = useRef(0);
-  const [frameSrc, setFrameSrc] = useState(() => (videoPath ? readCachedThumbFrame(videoPath) : null) ?? "");
-  const [videoReady, setVideoReady] = useState(() => Boolean(videoPath && readCachedThumbFrame(videoPath)));
-
-  useEffect(() => {
-    if (!shouldLoad || !videoPath || frameSrc) return;
-    const cached = readCachedThumbFrame(videoPath);
-    if (cached) {
-      setFrameSrc(cached);
-      setVideoReady(true);
-      return;
-    }
-    let cancelled = false;
-    const url = gridThumbUrl(videoPath);
-    const img = new Image();
-    const startedAt = performance.now();
-    img.onload = () => {
-      reportImageResult(img, "loaded", startedAt, "invisible-preload");
-      if (cancelled) return;
-      if (img.naturalWidth && img.naturalHeight) {
-        writeCachedAspectRatio(videoPath, img.naturalWidth / img.naturalHeight);
-        onRatioRef.current?.(img.naturalWidth / img.naturalHeight);
-      }
-      writeCachedThumbFrame(videoPath, url);
-      setFrameSrc(url);
-      setVideoReady(true);
-    };
-    img.onerror = () => {
-      reportImageResult(img, "failed", startedAt, "invisible-preload");
-      if (!cancelled) setFrameSrc("");
-    };
-    img.src = url;
-    return () => {
-      cancelled = true;
-    };
-  }, [shouldLoad, videoPath, frameSrc, onRatio]);
-
-  useEffect(() => {
-    if (!shouldLoad || frameSrc) return;
-    previewTimeRef.current = 0;
-    const video = videoRef.current;
-    if (!video) return;
-    let cancelled = false;
-    const prepare = async () => {
-      try {
-        await waitForMetadata(video);
-        if (cancelled) return;
-        const { videoWidth, videoHeight } = video;
-        if (videoWidth && videoHeight) {
-          if (videoPath) writeCachedAspectRatio(videoPath, videoWidth / videoHeight);
-          onRatioRef.current?.(videoWidth / videoHeight);
-        }
-        setVideoReady(true);
-        await ensureFrameAt(video, 0, () => cancelled);
-        if (cancelled) return;
-        previewTimeRef.current = await applyVideoPreviewTime(video, () => cancelled);
-      } catch (error) {
-        if (cancelled || isAbortError(error)) return;
-        previewTimeRef.current = 0;
-        setVideoReady(true);
-      }
-    };
-    void prepare();
-    return () => {
-      cancelled = true;
-      stopVideoPreview(video);
-    };
-  }, [shouldLoad, src, frameSrc, videoPath]);
-
-  const showMedia = shouldLoad || Boolean(frameSrc) || videoReady;
-
-  return <div ref={ref} className={`viewport-media-slot${showMedia && (frameSrc || videoReady) ? " ready" : ""}`}>
-    {showMedia && frameSrc ? (
-      <img className={className} src={frameSrc} alt="" decoding="async" fetchPriority="high" />
-    ) : null}
-    {showMedia && !frameSrc ? <video
-      ref={videoRef}
-      className={className}
-      src={src}
-      muted
-      playsInline
-      preload="metadata"
-      style={videoReady ? undefined : { opacity: 0 }}
-    /> : null}
-  </div>;
-}
-
-function CatalogRuntimeBadge({ timing }: { timing: CardTiming }) {
-  return (
-    <span
-      className="catalog-runtime-badge pointer-events-none absolute bottom-[10px] left-[10px] z-[4] inline-flex min-h-[28px] max-w-[calc(100%-20px)] flex-wrap items-center gap-x-1.5 rounded-[7px] border border-solid border-[rgba(255,255,255,0.2)] bg-[rgba(12,15,18,0.88)] px-[9px] py-[6px] text-[12px] leading-none font-semibold tracking-[0.01em] text-white tabular-nums shadow-[0_2px_10px_rgba(0,0,0,0.45)] backdrop-blur-[8px]"
-      aria-label={timing.ariaLabel}
-      suppressHydrationWarning
-    >
-      <span className="whitespace-nowrap text-white">{timing.primary}</span>
-      {timing.finish && (
-        <span className="whitespace-nowrap font-semibold text-[rgba(255,255,255,0.88)]">({timing.finish})</span>
-      )}
-    </span>
-  );
-}
-
-function CatalogArtwork({ src, name, initial, metadataPending }: { src?: string; name: string; initial: string; metadataPending: boolean }) {
-  const [imageResult, setImageResult] = useState<{ src: string; failed: boolean } | null>(null);
-  const imageSettled = Boolean(src && imageResult?.src === src);
-  const imageFailed = imageSettled && imageResult?.failed;
-  const loading = metadataPending || Boolean(src && !imageSettled);
-
-  return <>
-    {src && !imageFailed ? <CachedArtworkImage
-      key={src}
-      className="catalog-poster-image"
-      src={src}
-      alt={`${name} cover`}
-      loading="lazy"
-      style={!imageSettled ? { opacity: 0 } : undefined}
-      onLoad={() => setImageResult({ src, failed: false })}
-      onError={() => setImageResult({ src, failed: true })}
-    /> : null}
-    {!loading && (!src || imageFailed) ? <div className="folder-shape"><span>{initial}</span></div> : null}
-    {loading ? <div className={`catalog-artwork-loading${imageSettled && !imageFailed ? " with-artwork" : ""}`} role="status" aria-label={`Loading ${name}`}>
-      <span className="library-loading-spinner" aria-hidden="true" />
-      <span>{metadataPending ? "Loading details…" : "Loading artwork…"}</span>
-    </div> : null}
-  </>;
-}
-
-function ViewportImageThumb({ src, path, onRatio }: { src: string; path?: string; onRatio?: (ratio: number) => void }) {
-  const { ref, shouldLoad } = useViewportMedia<HTMLDivElement>();
-  const ready = (shouldLoad || Boolean(path && readCachedAspectRatio(path))) && Boolean(src);
-
-  return <div ref={ref} className={`viewport-video-preview ${ready ? "ready" : ""}`}>
-    <span className="preview-skeleton" />
-    {shouldLoad && src ? (
-      <img
-        className="thumb-video"
-        src={src}
-        alt=""
-        decoding="async"
-        fetchPriority="high"
-        onLoad={(event) => {
-          const img = event.currentTarget;
-          reportImageResult(img, "loaded");
-          if (img.naturalWidth && img.naturalHeight) {
-            const ratio = img.naturalWidth / img.naturalHeight;
-            if (path) writeCachedAspectRatio(path, ratio);
-            onRatio?.(ratio);
-          }
-        }}
-        onError={(event) => reportImageResult(event.currentTarget, "failed")}
-      />
-    ) : null}
-  </div>;
-}
-
-function ViewportVideoPreview({ item, onRatio, onDuration, onPreviewResult }: { item: MediaItem; onRatio: (ratio: number) => void; onDuration: (duration: number) => void; onPreviewResult?: (outcome: "loaded" | "failed") => void }) {
-  const { ref: containerRef, shouldLoad } = useViewportMedia<HTMLDivElement>();
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const onRatioRef = useRef(onRatio);
-  const onDurationRef = useRef(onDuration);
-  const onPreviewResultRef = useRef(onPreviewResult);
-  onRatioRef.current = onRatio;
-  onDurationRef.current = onDuration;
-  onPreviewResultRef.current = onPreviewResult;
-  const previewTimeRef = useRef(0);
-  const hoveringRef = useRef(false);
-  const [hovering, setHovering] = useState(false);
-  const [frameSrc, setFrameSrc] = useState(() => (item.path ? readCachedThumbFrame(item.path) : null) ?? "");
-  const [videoReady, setVideoReady] = useState(() => Boolean(item.path && readCachedThumbFrame(item.path)));
-  const ready = Boolean(frameSrc || videoReady);
-
-  useEffect(() => {
-    if (!shouldLoad || !item.path || frameSrc) return;
-    const cached = readCachedThumbFrame(item.path);
-    if (cached) {
-      setFrameSrc(cached);
-      setVideoReady(true);
-      return;
-    }
-    let cancelled = false;
-    const url = gridThumbUrl(item.path);
-    const img = new Image();
-    const startedAt = performance.now();
-    img.onload = () => {
-      reportImageResult(img, "loaded", startedAt, "invisible-preload");
-      onPreviewResultRef.current?.("loaded");
-      if (cancelled) return;
-      if (img.naturalWidth && img.naturalHeight) {
-        writeCachedAspectRatio(item.path!, img.naturalWidth / img.naturalHeight);
-        onRatioRef.current(img.naturalWidth / img.naturalHeight);
-      }
-      writeCachedThumbFrame(item.path!, url);
-      setFrameSrc(url);
-      setVideoReady(true);
-    };
-    img.onerror = () => {
-      reportImageResult(img, "failed", startedAt, "invisible-preload");
-      // A missing grid JPEG is not a failed card: the visible video fallback
-      // below takes over and reports once it has real media metadata.
-      if (!cancelled) setFrameSrc("");
-    };
-    img.src = url;
-    return () => {
-      cancelled = true;
-    };
-  }, [shouldLoad, item.path, frameSrc]);
-
-  useEffect(() => {
-    if (!shouldLoad || !item.src || frameSrc) return;
-    let cancelled = false;
-    let video = videoRef.current;
-    previewTimeRef.current = 0;
-    const stop = () => cancelled || hoveringRef.current;
-    const prepare = async (element: HTMLVideoElement) => {
-      try {
-        await waitForMetadata(element);
-        if (cancelled) return;
-        const { videoWidth, videoHeight, duration } = element;
-        if (videoWidth && videoHeight) {
-          if (item.path) writeCachedAspectRatio(item.path, videoWidth / videoHeight);
-          onRatioRef.current(videoWidth / videoHeight);
-        }
-        if (Number.isFinite(duration)) onDurationRef.current(duration);
-        setVideoReady(true);
-        onPreviewResultRef.current?.("loaded");
-        await ensureFrameAt(element, 0, stop);
-        if (cancelled) return;
-        previewTimeRef.current = await applyVideoPreviewTime(element, stop);
-      } catch (error) {
-        if (cancelled || isAbortError(error)) return;
-        previewTimeRef.current = 0;
-        setVideoReady(true);
-        onPreviewResultRef.current?.("failed");
-      }
-    };
-    const start = () => {
-      video = videoRef.current;
-      if (!video) {
-        if (!cancelled) window.requestAnimationFrame(start);
-        return;
-      }
-      void prepare(video);
-    };
-    start();
-    return () => {
-      cancelled = true;
-      if (video) stopVideoPreview(video);
-    };
-  }, [shouldLoad, item.path, item.src, frameSrc]);
-
-  const showMedia = shouldLoad || ready;
-
-  return <div
-    ref={containerRef}
-    className={`viewport-video-preview ${ready ? "ready" : ""}`}
-    onMouseEnter={() => {
-      if (!showMedia) return;
-      hoveringRef.current = true;
-      setHovering(true);
-      const video = videoRef.current;
-      if (video) playPreviewFromStart(video);
-    }}
-    onMouseLeave={() => {
-      hoveringRef.current = false;
-      setHovering(false);
-      const video = videoRef.current;
-      if (video) resetPreviewFrame(video, previewTimeRef.current);
-    }}
-  >
-    <span className="preview-skeleton" />
-    {showMedia && frameSrc && !hovering ? (
-      <img className="thumb-video" src={frameSrc} alt="" decoding="async" fetchPriority="high" />
-    ) : null}
-    {showMedia && item.src && (hovering || !frameSrc) ? <video
-      ref={videoRef}
-      className="thumb-video"
-      src={item.src}
-      muted
-      loop
-      playsInline
-      preload="metadata"
-      style={{ opacity: frameSrc && !hovering ? 0 : videoReady ? 1 : 0 }}
-    /> : null}
-  </div>;
-}
-
-function EpisodeVideoPreview({ item, episode, onRatio, onDuration, onPreviewResult }: { item: MediaItem; episode?: EpisodeMetadata; onRatio: (ratio: number) => void; onDuration: (duration: number) => void; onPreviewResult?: (outcome: "loaded" | "failed") => void }) {
-  const { ref, shouldLoad } = useViewportMedia<HTMLDivElement>();
-  const [imageFailed, setImageFailed] = useState(false);
-  const cachedRatio = item.path ? readCachedAspectRatio(item.path) : null;
-  if (!episode?.thumbnail || imageFailed) {
-    return <ViewportVideoPreview item={item} onRatio={onRatio} onDuration={onDuration} onPreviewResult={onPreviewResult} />;
-  }
-  return <div ref={ref} className={`viewport-video-preview ${shouldLoad || cachedRatio ? "ready" : ""}`}>
-    <span className="preview-skeleton" />
-    {shouldLoad ? <>
-      <img
-        className="thumb-video episode-thumbnail"
-        src={episode.thumbnail}
-        alt={episode.name ?? episode.title ? `${episode.name ?? episode.title} episode image` : `Season ${episode.season}, episode ${episode.episode}`}
-        decoding="async"
-        fetchPriority="high"
-        onLoad={(event) => {
-          const img = event.currentTarget;
-          reportImageResult(img, "loaded");
-          onPreviewResult?.("loaded");
-          if (img.naturalWidth && img.naturalHeight) {
-            const ratio = img.naturalWidth / img.naturalHeight;
-            if (item.path) writeCachedAspectRatio(item.path, ratio);
-            onRatio(ratio);
-          }
-        }}
-        onError={(event) => { reportImageResult(event.currentTarget, "failed"); setImageFailed(true); }}
-      />
-      <VideoDurationProbe item={item} onRatio={onRatio} onDuration={onDuration} shouldLoad={shouldLoad} />
-    </> : null}
-  </div>;
-}
-
-function VideoDurationProbe({ item, onRatio, onDuration, shouldLoad = true }: { item: MediaItem; onRatio: (ratio: number) => void; onDuration: (duration: number) => void; shouldLoad?: boolean }) {
-  if (!shouldLoad) return null;
-  return <div className="duration-probe" aria-hidden="true"><video src={item.src} preload="metadata" onLoadedMetadata={(event) => { const { duration, videoWidth, videoHeight } = event.currentTarget; if (Number.isFinite(duration)) onDuration(duration); if (videoWidth && videoHeight) { if (item.path) writeCachedAspectRatio(item.path, videoWidth / videoHeight); onRatio(videoWidth / videoHeight); } }} /></div>;
-}
-
-const formatAudioTime = (seconds: number) => {
-  if (!Number.isFinite(seconds) || seconds < 0) return "0:00";
-  const rounded = Math.floor(seconds);
-  return `${Math.floor(rounded / 60)}:${String(rounded % 60).padStart(2, "0")}`;
-};
-
-const AUDIO_WAVEFORM = Array.from({ length: 42 }).map((_, i) => {
-  const norm = (i / 41) * Math.PI;
-  const window = Math.sin(norm);
-  const noise = Math.sin(i * 2.1) * Math.cos(i * 1.3);
-  return Math.max(8, (Math.abs(noise) * 45 + 15) * window);
-});
-
-const audioWaveformFor = (name: string) => {
-  let seed = 0;
-  for (let i = 0; i < name.length; i += 1) seed = (seed * 31 + name.charCodeAt(i)) | 0;
-  return AUDIO_WAVEFORM.map((height, index) => {
-    const variation = 0.72 + (Math.abs(Math.sin(seed * 0.017 + index * 1.71)) * 0.56);
-    return Math.max(7, Math.round(height * variation));
-  });
-};
-
-function PreviewAudioPlayer({ src, name }: { src: string; name: string }) {
-  const audioRef = useRef<HTMLAudioElement>(null);
-  const [playing, setPlaying] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
-  const [volume, setVolume] = useState(1);
-  const seek = (time: number) => {
-    const audio = audioRef.current;
-    if (!audio) return;
-    const nextTime = Math.max(0, Math.min(duration || audio.duration || 0, time));
-    audio.currentTime = nextTime;
-    setCurrentTime(nextTime);
-  };
-  const togglePlayback = () => {
-    const audio = audioRef.current;
-    if (!audio) return;
-    if (audio.paused) void audio.play(); else audio.pause();
-  };
-  return <div className="preview-audio-player">
-    <audio ref={audioRef} className="preview-audio-source" src={src} preload="metadata" autoPlay onLoadedMetadata={(event) => setDuration(event.currentTarget.duration)} onTimeUpdate={(event) => setCurrentTime(event.currentTarget.currentTime)} onPlay={() => setPlaying(true)} onPause={() => setPlaying(false)} onEnded={() => { setPlaying(false); setCurrentTime(0); }} />
-    <div className="preview-audio-title"><span aria-hidden="true">♫</span><div><b>{name}</b><small>Audio player</small></div></div>
-    <div className="preview-audio-controls">
-      <button type="button" onClick={() => seek(currentTime - 5)} aria-label="Skip back 5 seconds" title="Back 5 seconds">-5</button>
-      <button type="button" className="preview-audio-play" onClick={togglePlayback} aria-label={playing ? "Pause" : "Play"}>{playing ? "Pause" : "Play"}</button>
-      <button type="button" onClick={() => seek(currentTime + 5)} aria-label="Skip forward 5 seconds" title="Forward 5 seconds">+5</button>
-      <span>{formatAudioTime(currentTime)} / {formatAudioTime(duration)}</span>
-    </div>
-    <input className="preview-audio-seek" aria-label="Playback position" type="range" min="0" max={duration || 0} step="0.1" value={Math.min(currentTime, duration || 0)} onChange={(event) => seek(Number(event.target.value))} />
-    <div className="preview-audio-volume"><span aria-hidden="true">{volume === 0 ? "Muted" : `Volume ${volumeLabelFromSlider(volume)}`}</span><input aria-label="Volume" aria-valuetext={volumeLabelFromSlider(volume)} type="range" min="0" max="1" step="0.01" value={volume} onChange={(event) => { const nextPosition = Number(event.target.value); setVolume(nextPosition); if (audioRef.current) audioRef.current.volume = volumeFromSlider(nextPosition); }} /></div>
-  </div>;
-}
-
 type MixedMediaListRowProps = {
   folderDescription?: string;
   episodeThumbnail?: string;
@@ -965,15 +216,6 @@ type MixedMediaListRowProps = {
   nowPlayingActive?: boolean;
   children?: ReactNode;
 };
-
-function NowPlayingEq({ active }: { active: boolean }) {
-  return (
-    <span className={`now-playing-eq${active ? " active" : ""}`} aria-hidden="true">
-      <i /><i /><i /><i />
-    </span>
-  );
-}
-
 function MixedMediaListRow({
   folderDescription,
   playbackProgress = 0,
@@ -1112,9 +354,7 @@ function MixedMediaListRow({
     </article>
   );
 }
-
 const nav = mainNavigation;
-
 // "Series · S01E03 · Episode name" reads as a muted series line above the episode name,
 // so a narrow card never ends a line on a separator.
 function mediaTitleContent(text: string) {
@@ -1123,7 +363,9 @@ function mediaTitleContent(text: string) {
   const code = parts[1].replace(/^S0*(\d+)E0*(\d+)$/, "S$1 E$2");
   return <><span className="media-title-kicker">{parts[0]} · {code}</span>{parts.slice(2).join(" · ")}</>;
 }
-
+const ACTIVE_DOWNLOAD_POLL_MS = 1_000;
+// Downloads can also start from another device or an approved request.
+const IDLE_DOWNLOAD_POLL_MS = 10_000;
 export default function Home() {
   const appConfirm = useAppConfirm();
   const sessionUser = useMemo(() => getSessionUser(), []);
@@ -1166,7 +408,7 @@ export default function Home() {
   const [requestedDeletePaths, setRequestedDeletePaths] = useState<Set<string>>(() => new Set());
   const [offlineMetadataHydrated, setOfflineMetadataHydrated] = useState(!Capacitor.isNativePlatform());
   const offlineMetadataHydration = useRef<Promise<void>>(Promise.resolve());
-  const [playback, setPlayback] = useState<Record<string, PlaybackState>>(() => initialSnapshot?.playback ?? {});
+  const [playback, setPlayback] = useState<Record<string, WatchProgress>>(() => initialSnapshot?.playback ?? {});
   const [lastAccessed, setLastAccessed] = useState<Record<string, number>>(() => initialSnapshot?.lastAccessed ?? {});
   // Tags and playlists edited offline are shown as they will be once synced.
   const [initialOrganization] = useState(() => applyPendingOrganization({
@@ -1272,7 +514,6 @@ export default function Home() {
   const [serverTotal, setServerTotal] = useState(() => initialSnapshot?.serverTotal ?? 0);
   const [serverPageLoading, setServerPageLoading] = useState(false);
   const [clientFilterLoadedFolderKey, setClientFilterLoadedFolderKey] = useState<string | null>(null);
-  const [debugInfo, setDebugInfo] = useState<LibraryDebugInfo>({});
   const debugInfoRef = useRef<LibraryDebugInfo>({});
   const [imageBatchByPath, setImageBatchByPath] = useState<Record<string, number>>({});
   const nextServerBatchIdRef = useRef(0);
@@ -1292,7 +533,6 @@ export default function Home() {
       imagesFailed: 0,
     }].slice(-12);
     debugInfoRef.current = { ...debugInfoRef.current, serverBatches };
-    setDebugInfo(debugInfoRef.current);
     if (imageCount) {
       pendingBatchImagesRef.current.set(id, { startedAt: performance.now(), paths: new Set(imagePaths) });
       setImageBatchByPath((current) => ({ ...current, ...Object.fromEntries(imagePaths.map((path) => [path, id])) }));
@@ -1301,7 +541,6 @@ export default function Home() {
         ? { ...batch, imagesReadyMs: 0 }
         : batch);
       debugInfoRef.current = { ...debugInfoRef.current, serverBatches: completedBatches };
-      setDebugInfo(debugInfoRef.current);
     }
   };
   const recordBatchImageResult = (batchId: number, path: string, outcome: "loaded" | "failed") => {
@@ -1317,7 +556,6 @@ export default function Home() {
       }
       : batch);
     debugInfoRef.current = { ...debugInfoRef.current, serverBatches };
-    setDebugInfo(debugInfoRef.current);
     if (!pending.paths.size) pendingBatchImagesRef.current.delete(batchId);
   };
   const recordBatchImageFinished = (target: Element, outcome: "loaded" | "failed") => {
@@ -1486,6 +724,8 @@ export default function Home() {
   const [backgroundMagnetStatus, setBackgroundMagnetStatus] = useState("");
   const [hiddenMagnetHashes, setHiddenMagnetHashes] = useState<string[]>([]);
   const [ytDlpJobs, setYtDlpJobs] = useState<YtDlpJob[]>([]);
+  const magnetPollerRef = useRef<Poller | null>(null);
+  const ytDlpPollerRef = useRef<Poller | null>(null);
   const [ytDlpControlId, setYtDlpControlId] = useState<string | null>(null);
   const [downloadModalHash, setDownloadModalHash] = useState<string | null>(null);
   const [magnetControlHash, setMagnetControlHash] = useState<string | null>(null);
@@ -1618,7 +858,7 @@ export default function Home() {
       })() ]); // Keep each last visible count if its endpoint is unavailable.
     };
     const initial = window.setTimeout(() => void loadRequests(), 0);
-    const timer = window.setInterval(() => void loadRequests(), 30_000);
+    const timer = window.setInterval(() => { if (document.visibilityState === "visible") void loadRequests(); }, 30_000);
     return () => { active = false; window.clearTimeout(initial); window.clearInterval(timer); };
   }, [sessionUser?.id, sessionUser?.is_admin]);
 
@@ -1632,7 +872,7 @@ export default function Home() {
       } catch { /* A temporary connection loss should not clear the current labels. */ }
     };
     const initial = window.setTimeout(() => void loadOwnRequests(), 0);
-    const timer = window.setInterval(() => void loadOwnRequests(), 30_000);
+    const timer = window.setInterval(() => { if (document.visibilityState === "visible") void loadOwnRequests(); }, 30_000);
     return () => { active = false; window.clearTimeout(initial); window.clearInterval(timer); };
   }, [sessionUser]);
 
@@ -1665,8 +905,12 @@ export default function Home() {
     checkServerConnectionRef.current = checkConnection;
     window.addEventListener("online", checkConnection);
     window.addEventListener("offline", checkConnection);
-    const timer = window.setInterval(checkConnection, 5_000);
+    // A hidden page has nothing to update; returning to it checks at once.
+    const checkWhenVisible = () => { if (document.visibilityState === "visible") checkConnection(); };
+    document.addEventListener("visibilitychange", checkWhenVisible);
+    const timer = window.setInterval(checkWhenVisible, 5_000);
     return () => {
+      document.removeEventListener("visibilitychange", checkWhenVisible);
       connection.stop();
       checkServerConnectionRef.current = null;
       window.clearInterval(timer);
@@ -1972,9 +1216,11 @@ export default function Home() {
 
   useEffect(() => {
     if (!canAccessNotes || section !== "notes") return;
-    void loadSharedTodo();
-    const timer = window.setInterval(() => { void loadSharedTodo(); }, 3000);
-    return () => window.clearInterval(timer);
+    const poller = startPolling(async () => {
+      await loadSharedTodo();
+      return 3_000;
+    });
+    return poller.stop;
   }, [canAccessNotes, loadSharedTodo, section]);
 
   useEffect(() => {
@@ -2166,7 +1412,6 @@ export default function Home() {
         }));
         const cacheReadMs = performance.now() - backgroundLoadStarted;
         debugInfoRef.current = { cacheState: "hit", cacheLoadTimeMs: cacheReadMs, folder: currentFolder, serverBatches: [] };
-        setDebugInfo(debugInfoRef.current);
         libraryCache.current = cached;
         setItems(cachedItems);
         setFavoritePaths(cached.userState.favorites);
@@ -2184,11 +1429,9 @@ export default function Home() {
         setBackendState("cached");
       } else if (!items.length || !items.some((item) => item.parent === (currentFolder ?? undefined))) {
         debugInfoRef.current = { cacheState: "miss", cacheLoadTimeMs: cacheReadMs, folder: currentFolder, serverBatches: [] };
-        setDebugInfo(debugInfoRef.current);
         setBackendState("loading");
       } else {
         debugInfoRef.current = { cacheState: "miss", cacheLoadTimeMs: cacheReadMs, folder: currentFolder, serverBatches: [] };
-        setDebugInfo(debugInfoRef.current);
       }
       try {
         const [response, librariesResponse, userStateResponse, coversResponse] = await Promise.all([
@@ -2245,7 +1488,6 @@ export default function Home() {
           ...debugInfoRef.current,
           serverLoadTimeMs: apiWaitMs,
         };
-        setDebugInfo(debugInfoRef.current);
         saveBrowseSnapshot({
           url: `${window.location.pathname}${window.location.search}`,
           folder: currentFolder,
@@ -2582,8 +1824,8 @@ export default function Home() {
           }
         }
         activeMagnetHashes.current = nextHashes;
-        setBackgroundMagnetDownloads(activeDownloads);
-        setHiddenMagnetHashes((current) => current.filter((hash) => nextHashes.has(hash)));
+        setBackgroundMagnetDownloads((current) => keepIfEqual(current, activeDownloads));
+        setHiddenMagnetHashes((current) => keepIfEqual(current, current.filter((hash) => nextHashes.has(hash))));
         if (
           Date.now() < downloadLibraryRefreshUntil.current
           && Date.now() - lastDownloadLibraryRefresh.current >= 1_500
@@ -2595,21 +1837,19 @@ export default function Home() {
         // Modal readiness errors are shown in the modal; background status stays unobtrusive.
       }
     };
-    void loadMagnetProgress();
-    let timeout: number | undefined;
-    const poll = async () => {
+    const poller = startPolling(async () => {
       await loadMagnetProgress();
-      if (!cancelled) timeout = window.setTimeout(() => void poll(), 750);
-    };
-    void poll();
-    return () => { cancelled = true; if (timeout !== undefined) window.clearTimeout(timeout); };
+      const active = activeMagnetHashes.current.size > 0 || Date.now() < downloadLibraryRefreshUntil.current;
+      return active ? ACTIVE_DOWNLOAD_POLL_MS : IDLE_DOWNLOAD_POLL_MS;
+    });
+    magnetPollerRef.current = poller;
+    return () => { cancelled = true; poller.stop(); };
   }, [currentFolder, sessionUser, sort, sortDirection]);
 
   useEffect(() => {
     if (!sessionUser) return;
     let cancelled = false;
-    let timeout: number | undefined;
-    const poll = async () => {
+    const poller = startPolling(async () => {
       try {
         const response = await authFetch(`${API_BASE}/api/downloads/yt-dlp`);
         if (response.ok) {
@@ -2627,7 +1867,7 @@ export default function Home() {
               return title;
             });
             activeYtDlpJobIds.current = nextActiveJobIds;
-            setYtDlpJobs(activeJobs);
+            setYtDlpJobs((current) => keepIfEqual(current, activeJobs));
             if (completedNames.length) {
               const [libraryResponse, userStateResponse] = await Promise.all([
                 authFetch(libraryApiUrl(sort, sortDirection, currentFolder)),
@@ -2670,13 +1910,13 @@ export default function Home() {
             }
           }
         }
-      } catch {}
-      if (!cancelled) timeout = window.setTimeout(() => void poll(), 1500);
-    };
-    void poll();
+      } catch { /* The last known jobs stay visible until the server answers. */ }
+      return activeYtDlpJobIds.current.size > 0 ? ACTIVE_DOWNLOAD_POLL_MS : IDLE_DOWNLOAD_POLL_MS;
+    });
+    ytDlpPollerRef.current = poller;
     return () => {
       cancelled = true;
-      if (timeout !== undefined) window.clearTimeout(timeout);
+      poller.stop();
     };
   }, [currentFolder, sessionUser, sort, sortDirection]);
 
@@ -3382,7 +2622,11 @@ export default function Home() {
   useEffect(() => discardPreparedAudio, [currentFolder, section, audioPreloadOwner]);
   useEffect(() => {
     const grid = audioViewportRef.current;
-    if (!grid || !audioPreloadOwner || isFetchingNewFolder || typeof IntersectionObserver === "undefined") return;
+    if (!audioPreloadOwner) return;
+    if (!grid || isFetchingNewFolder || typeof IntersectionObserver === "undefined") {
+      discardPreparedAudio();
+      return;
+    }
     const visibleIds = new Set<string>();
     const publish = () => updateViewportAudio(visibleIds, audioPreloadOwner);
     const observer = new IntersectionObserver((changes) => {
@@ -3403,7 +2647,7 @@ export default function Home() {
         visibleIds.add(id);
       }
     }
-    if (visibleIds.size > 0) publish();
+    publish();
     document.addEventListener("visibilitychange", publish);
     return () => {
       observer.disconnect();
@@ -3595,7 +2839,7 @@ export default function Home() {
     }, 2800);
   };
 
-  const readPlayback = (item: MediaItem): PlaybackState | null => item.path && savesWatchProgress(item.path) ? playback[item.path] ?? null : null;
+  const readPlayback = (item: MediaItem): WatchProgress | null => item.path && savesWatchProgress(item.path) ? playback[item.path] ?? null : null;
   function playbackResumeTime(item: MediaItem) {
     if (!item.path || !savesWatchProgress(item.path)) return 0;
     const remote = readPlayback(item);
@@ -3904,61 +3148,6 @@ export default function Home() {
       return;
     }
     setPreview(item);
-  };
-
-  const loadCatalogVideos = async (path: string): Promise<MediaItem[]> => {
-    const folders = [path];
-    const visited = new Set<string>();
-    const videos: MediaItem[] = [];
-    const loadDirectVideo = async (filePath: string): Promise<MediaItem | null> => {
-      const slash = filePath.lastIndexOf("/");
-      if (slash < 0) return null;
-      const parent = filePath.slice(0, slash);
-      let offset = 0;
-      let hasMore = true;
-      while (hasMore) {
-        const response = await authFetch(libraryApiUrl("name", "asc", parent, offset));
-        if (!response.ok) throw new Error(`Server returned ${response.status}`);
-        const entries = await response.json() as ApiLibraryEntry[];
-        const match = entries
-          .map(apiEntryToMediaItem)
-          .find((item): item is MediaItem => item?.kind === "video" && item.path === filePath && Boolean(item.src));
-        if (match) return match;
-        offset += libraryConsumedCount(response, entries.length);
-        hasMore = response.headers.get("x-tms-has-more") === "true" && entries.length > 0;
-      }
-      return null;
-    };
-    // Titles normally contain only a few season folders. Keep the walk bounded
-    // so a malformed library response can never turn one Play click into a
-    // whole-library scan.
-    while (folders.length && visited.size < 80) {
-      const folder = folders.shift()!;
-      if (visited.has(folder)) continue;
-      visited.add(folder);
-      let offset = 0;
-      let hasMore = true;
-      while (hasMore) {
-        const response = await authFetch(libraryApiUrl("name", "asc", folder, offset));
-        if (!response.ok) {
-          // Root-level movie files are catalog titles too, but their title path
-          // is the file itself. Verify that exact file through its real parent
-          // folder instead of asking the folder API to open an MKV as a folder.
-          if (response.status === 404 && folder === path && offset === 0) {
-            const directVideo = await loadDirectVideo(path);
-            if (directVideo) return [directVideo];
-          }
-          throw new Error(`Server returned ${response.status}`);
-        }
-        const entries = await response.json() as ApiLibraryEntry[];
-        const loaded = entries.map(apiEntryToMediaItem).filter((item): item is MediaItem => item !== null);
-        videos.push(...loaded.filter((item) => item.kind === "video" && item.src));
-        loaded.filter((item) => item.kind === "folder" && item.path).forEach((item) => folders.push(item.path!));
-        offset += libraryConsumedCount(response, entries.length);
-        hasMore = response.headers.get("x-tms-has-more") === "true" && entries.length > 0;
-      }
-    }
-    return videos;
   };
 
   const playCatalogTitle = (path: string, kind: "movie" | "series") => {
@@ -4833,7 +4022,6 @@ export default function Home() {
       })
       .catch(() => flash("Could not add the Home screen shortcut"));
   };
-  const folderPath = (folder: MediaItem) => mediaPath(folder) ?? folder.name;
   const automaticFolderCover = (path: string) => {
     const candidates = descendantsOfFolder(items, path).filter((item) => (item.kind === "image" || item.kind === "video") && item.src);
     return candidates.length ? candidates[stableId(`cover:${path}`) % candidates.length] : null;
@@ -5565,6 +4753,7 @@ export default function Home() {
   };
   const dismissIncomingMagnet = () => {
     setIncomingMagnet(null);
+    magnetPollerRef.current?.wake();
   };
   // The queue ref is the source of truth for the upload workers; React state
   // mirrors it for rendering.
@@ -6347,7 +5536,6 @@ export default function Home() {
       // Server timing instead of making an already usable screen look slow.
       const totalWaitMs = performance.now() - totalStartedRef.current;
       debugInfoRef.current = { ...load, imageLoadTimeMs: loadMs, totalWaitMs };
-      setDebugInfo(debugInfoRef.current);
       imageLoadReportedRef.current = loadStartedRef.current;
       reportClientPerformance("library_load_complete", totalWaitMs, {
         cache_hit: load.cacheState === "hit",
@@ -9299,6 +8487,7 @@ export default function Home() {
             activeYtDlpJobIds.current.add(job.id);
             activeYtDlpJobTitles.current.set(job.id, job.title);
             setYtDlpJobs((current) => [job, ...current.filter((item) => item.id !== job.id)]);
+            ytDlpPollerRef.current?.wake();
           }}
         />
       )}
@@ -9306,7 +8495,7 @@ export default function Home() {
         <MagnetDownloader
           destination={magnetTarget}
           destinations={magnetDestinations}
-          onClose={() => setMagnetTarget(null)}
+          onClose={() => { setMagnetTarget(null); magnetPollerRef.current?.wake(); }}
         />
       )}
       {downloadModalHash && !incomingMagnet && !magnetTarget && (
@@ -10158,7 +9347,3 @@ export default function Home() {
     </main>
   );
 }
-
-
-
-

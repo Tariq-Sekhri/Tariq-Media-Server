@@ -210,7 +210,6 @@
     font-variant-numeric: tabular-nums;
   }
 
-  :is(.watch-player, .miniplayer) .watch-quality-icon,
   :is(.watch-player, .miniplayer) .watch-quality-label {
     display: none;
   }
@@ -263,10 +262,6 @@
     background: transparent;
     box-shadow: none;
   }
-
-  :is(.watch-player, .miniplayer) .watch-settings-menu .wctl-set-t6 {
-    display: none !important;
-  }
 }
 
 @container watch-player (min-width: 1100px) {
@@ -308,8 +303,7 @@
     font-size: 13px;
   }
 
-  :is(.watch-player, .miniplayer) .watch-quality-label,
-  :is(.watch-player, .miniplayer) .watch-quality-icon {
+  :is(.watch-player, .miniplayer) .watch-quality-label {
     display: inline !important;
   }
 
@@ -623,7 +617,6 @@
   }
   :is(.watch-player, .miniplayer) .watch-control-row .watch-controls-right button {
     min-width: 48px !important;
-    min-height: 48px;
     flex-shrink: 0;
   }
   :is(.watch-player, .miniplayer) .watch-control-row .watch-controls-right {

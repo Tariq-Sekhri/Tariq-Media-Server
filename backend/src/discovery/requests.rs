@@ -68,7 +68,7 @@ pub struct Request {
     #[serde(default)]
     pub proposal: Option<String>,
 }
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 pub struct Queue {
     pub requests: Vec<Request>,
 }

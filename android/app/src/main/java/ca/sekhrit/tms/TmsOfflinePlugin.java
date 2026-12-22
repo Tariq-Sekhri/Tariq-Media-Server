@@ -156,6 +156,12 @@ public class TmsOfflinePlugin extends Plugin {
             call.reject("No offline folder was selected.");
             return;
         }
+        // Indexing a large folder can take many seconds, and activity results
+        // arrive on the UI thread.
+        new Thread(() -> useLocation(call, data), "tms-offline-location").start();
+    }
+
+    private void useLocation(PluginCall call, Intent data) {
         Uri tree = data.getData();
         int flags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_WRITE_URI_PERMISSION);
         try {
@@ -1273,8 +1279,10 @@ public class TmsOfflinePlugin extends Plugin {
         File temporary = new File(getContext().getFilesDir(), MANIFEST + ".tmp");
         try (FileOutputStream output = new FileOutputStream(temporary)) {
             output.write(manifest.toString().getBytes(StandardCharsets.UTF_8));
+            output.getFD().sync();
         }
-        if (file.exists() && !file.delete()) throw new Exception("Could not update the offline catalog.");
+        // The rename replaces the old catalog in one step. Deleting it first
+        // would lose every download if the app stopped in between.
         if (!temporary.renameTo(file)) throw new Exception("Could not save the offline catalog.");
     }
 
@@ -1310,6 +1318,8 @@ public class TmsOfflinePlugin extends Plugin {
 
     @Override
     protected void handleOnDestroy() {
+        // Queued downloads still need the watchdog, so it stops after them.
+        downloads.execute(downloadWatchdog::shutdown);
         downloads.shutdown();
     }
 }

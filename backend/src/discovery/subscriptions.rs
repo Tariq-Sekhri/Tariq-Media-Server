@@ -23,7 +23,7 @@ pub struct Subscription {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub check_error: Option<String>,
 }
-#[derive(Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Serialize)]
 #[serde(default)]
 struct Subscriptions {
     subscriptions: Vec<Subscription>,

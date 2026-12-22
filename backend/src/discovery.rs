@@ -24,22 +24,23 @@ pub(super) fn data_path(state: &AppState, file: &str) -> PathBuf {
         .expect("data directory")
         .join(file)
 }
-pub(super) async fn load<T: serde::de::DeserializeOwned + Default>(
+pub(super) async fn load<T: serde::de::DeserializeOwned + Clone + Default + Send + Sync + 'static>(
     state: &AppState,
     file: &str,
 ) -> Result<T, (StatusCode, Json<Value>)> {
-    match tokio::fs::read(data_path(state, file)).await {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|_| {
-            error(
+    match persistence::read_shared::<T>(&data_path(state, file)).await {
+        Ok(value) => Ok(value.map(Arc::unwrap_or_clone).unwrap_or_default()),
+        Err(persistence::ReadError::Corrupt(problem)) => {
+            tracing::error!(%problem, file, "Discovery data is damaged");
+            Err(error(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "Discovery data is damaged; restore its backup before continuing.",
-            )
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(T::default()),
-        Err(_) => Err(error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Discovery data cannot be read.",
-        )),
+            ))
+        }
+        Err(persistence::ReadError::Io(problem)) => {
+            tracing::error!(%problem, file, "Discovery data cannot be read");
+            Err(error(StatusCode::INTERNAL_SERVER_ERROR, "Discovery data cannot be read."))
+        }
     }
 }
 pub(super) async fn user(
@@ -159,7 +160,7 @@ pub(super) struct TitleMatch {
     pub tmdb_id: u64,
     pub path: String,
 }
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Matches {
     pub titles: Vec<TitleMatch>,
 }
@@ -260,7 +261,7 @@ async fn bootstrap(State(state): State<AppState>, headers: HeaderMap) -> ApiResu
 }
 
 const HISTORY_FILE: &str = "discovery-history.json";
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 struct SearchHistory {
     users: BTreeMap<u64, Vec<String>>,

@@ -140,12 +140,39 @@ public class ShortcutCreatorActivity extends Activity {
     protected void onActivityResult(int requestCode, int resultCode, Intent data) {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode != PICK_IMAGE || resultCode != RESULT_OK || data == null || data.getData() == null) return;
-        try (InputStream stream = getContentResolver().openInputStream(data.getData())) {
-            selectedImage = BitmapFactory.decodeStream(stream);
-            emojiInput.setText("");
-            refreshPreview();
-        } catch (Exception error) {
-            Toast.makeText(this, "Could not use that picture", Toast.LENGTH_SHORT).show();
+        Uri picture = data.getData();
+        new Thread(() -> {
+            Bitmap decoded = decodePicture(picture);
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                if (decoded == null) {
+                    Toast.makeText(this, "Could not use that picture", Toast.LENGTH_SHORT).show();
+                    return;
+                }
+                selectedImage = decoded;
+                emojiInput.setText("");
+                refreshPreview();
+            });
+        }, "tms-shortcut-picture").start();
+    }
+
+    /** A full camera photo can need over 100 MB; the icon is only 192 pixels. */
+    private Bitmap decodePicture(Uri picture) {
+        try {
+            BitmapFactory.Options options = new BitmapFactory.Options();
+            options.inJustDecodeBounds = true;
+            try (InputStream stream = getContentResolver().openInputStream(picture)) {
+                BitmapFactory.decodeStream(stream, null, options);
+            }
+            int shortest = Math.min(options.outWidth, options.outHeight);
+            options.inJustDecodeBounds = false;
+            options.inSampleSize = 1;
+            while (shortest / (options.inSampleSize * 2) >= 384) options.inSampleSize *= 2;
+            try (InputStream stream = getContentResolver().openInputStream(picture)) {
+                return BitmapFactory.decodeStream(stream, null, options);
+            }
+        } catch (Exception unreadable) {
+            return null;
         }
     }
 

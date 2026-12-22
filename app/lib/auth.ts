@@ -71,6 +71,15 @@ const syncSessionCookie = (token: string) => {
   }
 };
 
+/** True when the browser will send the session by itself, as with a WebSocket. */
+export const sessionCookieMatches = (token: string) => {
+  try {
+    return Boolean(token) && document.cookie.split("; ").includes(`${SESSION_COOKIE}=${token}`);
+  } catch {
+    return false;
+  }
+};
+
 export const getSessionToken = () => {
   if (typeof window === "undefined") return "";
   const token = readSessionToken();

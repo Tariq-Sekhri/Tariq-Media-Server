@@ -622,6 +622,16 @@ function Start-TmsFrontendWatcher {
     Write-Host 'Started production frontend rebuild watcher.'
 }
 
+function Start-TmsSystemStallSampler {
+    # The sampler holds a single-instance mutex, so starting it again is harmless.
+    $samplerScript = Join-Path $projectRoot 'scripts\system-stall-sampler.ps1'
+    $samplerLog = Join-Path $dataRoot 'logs\system-stall-sampler.log'
+    New-Item -ItemType Directory -Force (Split-Path $samplerLog) | Out-Null
+    Start-TmsDetachedProcess -FilePath 'powershell.exe' `
+        -Arguments "-NoLogo -NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$samplerScript`" -LogPath `"$samplerLog`"" `
+        -WorkingDirectory $projectRoot
+}
+
 if (!$frontendIsLoopbackOnly) {
     Enable-TmsFirewallRule -RuleName $firewallRuleName -Port $frontendPort
 }
@@ -664,6 +674,7 @@ if (!$BackendOnly) {
 if (!$BackendOnly -or (Test-TmsPortListening -Port $frontendPort)) {
     Start-TmsFrontendWatcher
 }
+try { Start-TmsSystemStallSampler } catch { Write-Host "System stall sampler did not start: $($_.Exception.Message)" }
 Restart-TmsStaleSupervisor
 Ensure-TmsSupervisor
 Ensure-TmsFolderPickerBroker
