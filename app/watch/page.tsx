@@ -3676,6 +3676,17 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
     void video.play().catch(() => undefined);
   };
 
+  const speedButtons = <>
+    <button type="button" className="watch-speed-step" aria-label="Decrease playback speed" disabled={playbackRate <= PLAYBACK_SPEED_MIN} onClick={() => adjustPlaybackRate(-PLAYBACK_SPEED_STEP)}>
+      <svg viewBox="0 0 20 14" aria-hidden="true"><path d="M8 1 2 7l6 6V1zm6 0-6 6 6 6V1z" /></svg>
+    </button>
+    <button type="button" className="watch-speed-display" aria-label={`Playback speed ${playbackRate.toFixed(2)}. Tap to reset to 1.`} onClick={resetPlaybackRate}>{playbackRate.toFixed(2)}</button>
+    <button type="button" className="watch-speed-step" aria-label="Increase playback speed" disabled={playbackRate >= PLAYBACK_SPEED_MAX} onClick={() => adjustPlaybackRate(PLAYBACK_SPEED_STEP)}>
+      <svg viewBox="0 0 20 14" aria-hidden="true"><path d="M12 1v12l6-6-6-6zM6 1v12l6-6-6-6z" /></svg>
+    </button>
+  </>;
+  const pipIcon = <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="16" rx="2" ry="2" /><rect x="12" y="11" width="7" height="5" rx="1" ry="1" /></svg>;
+
   return <main ref={mainRef} className={`watch-page${details?.kind === "video" ? " watch-page--video" : ""}${companionInstance ? " watch-page--companion" : ""}${controlsVisible ? " controls-visible" : ""}${nativePip ? " native-pip" : ""}${miniPlayer ? " watch-page--mini" : ""}${watchMode === "mini" && nativePip ? " watch-page--overlay" : ""}${showLoadingOverlay && details?.kind !== "image" ? " watch-page--loading" : ""}`} style={miniPlayer ? miniDrag.style : undefined} {...(miniPlayer ? miniDrag.handlers : {})} aria-label={miniPlayer ? companionInstance ? "Companion mini player" : "Mini player" : undefined}>
     <header className="watch-bar">
       <button className="watch-back" onClick={leaveToLibrary} aria-label="Back to library">←</button>
@@ -3683,6 +3694,10 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
       {details?.queueSource && queueLoadStatus !== "idle" && <p role="status">
         {queueLoadStatus === "loading" ? "Loading queue..." : <>Could not load queue. <button type="button" onClick={() => setQueueRetry((value) => value + 1)}>Retry queue</button></>}
       </p>}
+      {details && details.kind !== "image" && <section className="watch-bar-tools" aria-label="Player tools" onPointerDown={showControls} onClick={showControls}>
+        {canPip && <button type="button" className={`watch-bar-pip ${pip ? "active" : ""}`} onClick={togglePip} aria-label={pip ? "Exit picture-in-picture" : "Picture-in-picture"}>{pipIcon}</button>}
+        <span className="watch-bar-speed" role="group" aria-label="Playback speed">{speedButtons}</span>
+      </section>}
     </header>
     <section className="watch-stage" aria-label={details ? `Playing ${details.name}` : "Loading video"}>
       <div ref={playerRef} className={`watch-player${controlsVisible ? " controls-visible" : ""}`} style={{ "--watch-ratio": ratio } as CSSProperties} onPointerMove={handlePlayerPointer} onPointerDown={handlePlayerPointer} onPointerLeave={() => { if (!isPhoneLayout() && !qualityMenuOpen && !queueMenuOpen && !captionMenuOpen && !settingsMenuOpen && !volumeMenuOpen) setControlsVisible(false); }}>
@@ -3701,16 +3716,10 @@ export default function WatchPage({ companionInstance, foregroundMedia = false }
               </div> : null}
             </div>
             {details?.kind !== "image" && <div className="watch-speed-control" role="group" aria-label="Playback speed" onClick={(event) => { event.stopPropagation(); showControls(); }} onPointerDown={(event) => { event.stopPropagation(); showControls(); }}>
-              <button type="button" className="watch-speed-step" aria-label="Decrease playback speed" disabled={playbackRate <= PLAYBACK_SPEED_MIN} onClick={() => adjustPlaybackRate(-PLAYBACK_SPEED_STEP)}>
-                <svg viewBox="0 0 20 14" aria-hidden="true"><path d="M8 1 2 7l6 6V1zm6 0-6 6 6 6V1z" /></svg>
-              </button>
-              <button type="button" className="watch-speed-display" aria-label={`Playback speed ${playbackRate.toFixed(2)}. Tap to reset to 1.`} onClick={resetPlaybackRate}>{playbackRate.toFixed(2)}</button>
-              <button type="button" className="watch-speed-step" aria-label="Increase playback speed" disabled={playbackRate >= PLAYBACK_SPEED_MAX} onClick={() => adjustPlaybackRate(PLAYBACK_SPEED_STEP)}>
-                <svg viewBox="0 0 20 14" aria-hidden="true"><path d="M12 1v12l6-6-6-6zM6 1v12l6-6-6-6z" /></svg>
-              </button>
+              {speedButtons}
             </div>}
             {canPip && details?.kind !== "image" && <button type="button" className={`watch-pip-control ${pip ? "active" : ""}`} onClick={(event) => { event.stopPropagation(); togglePip(); }} onPointerDown={(event) => { event.stopPropagation(); showControls(); }} aria-label={pip ? "Exit picture-in-picture" : "Picture-in-picture"} title={pip ? "Exit picture-in-picture" : "Picture-in-picture"}>
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round"><rect x="3" y="4" width="18" height="16" rx="2" ry="2" /><rect x="12" y="11" width="7" height="5" rx="1" ry="1" /></svg>
+              {pipIcon}
             </button>}
             {autoplayBlocked && details?.kind !== "image" && <div className="watch-buffering-overlay watch-load-stalled">
               <button type="button" onClick={(event) => { event.stopPropagation(); if (videoRef.current) playSafely(videoRef.current); }}>Tap to resume</button>

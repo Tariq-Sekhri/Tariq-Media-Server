@@ -5737,8 +5737,23 @@ body .discover-title-dialog .discover-dialog-header { position: static; flex: 0 
   .watch-page--mini .watch-mini-compact-title b { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; -webkit-line-clamp: unset; font-size: 14px; line-height: 20px; }
   .watch-page--mini .watch-mini-compact-title small { line-height: 18px; }
 }
-@media (max-width: 760px) {
-  .watch-page:not(.watch-page--mini) :is(.watch-speed-control,.watch-pip-control) { display: none !important; }
+/* On phones the title bar covers the top of the video, so speed and
+   picture-in-picture live in the bar instead of underneath it. */
+.watch-bar-tools { display: none; }
+@media (max-width: 820px), (hover: none) and (pointer: coarse) and (orientation: landscape) {
+  .watch-page:not(.watch-page--mini) .watch-player:not(:fullscreen) :is(.watch-speed-control,.watch-pip-control) { display: none !important; }
+  .watch-page .watch-bar { grid-template-columns: 40px minmax(0, 1fr) auto; }
+  .watch-page:not(.watch-page--mini):not(.watch-page--loading) .watch-bar-tools { grid-column: 3; grid-row: 1; display: flex; align-items: center; gap: 8px; margin-left: auto; }
+  .watch-page:not(.controls-visible) .watch-bar-tools { visibility: hidden; pointer-events: none; }
+  .watch-bar-tools .watch-bar-speed { display: flex; overflow: hidden; border: 1px solid #39424b; border-radius: 10px; background: #151a1fd9; }
+  .watch-bar-tools button { width: 44px; min-width: 44px; height: 40px; min-height: 40px; padding: 0; border: 0; border-radius: 0; background: transparent; color: #f4f4f2; }
+  .watch-bar-tools button:active { background: #39424b; }
+  .watch-bar-tools .watch-speed-display { width: 52px; font-size: 15px; }
+  .watch-bar-tools .watch-bar-pip { border: 1px solid #39424b; border-radius: 10px; background: #151a1fd9; }
+  .watch-bar-tools .watch-bar-pip.active { color: #3bb3ff; }
+}
+@media (max-width: 760px) and (orientation: portrait) {
+  .watch-bar-tools .watch-bar-pip { display: none; }
 }
 .watch-seek-thumb { position: absolute; top: 50%; z-index: 2; width: 14px; height: 14px; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px #0009; transform: translate(-50%,-50%); }
 .watch-page--mini .watch-seek-thumb { display: none; }
